@@ -20,11 +20,12 @@ emdbg is maintained by [@niklaut](https://github.com/niklaut) from
 
 ## Features
 
-- Debug Probes: SWD and ITM/DWT over SWO.
+- Debug Probes: SWD, SEGGER RTT, and ITM/DWT over SWO.
     - [SEGGER J-Link](https://www.segger.com/products/debug-probes/j-link/): BASE Compact (3MB/s), EDU Mini.
-    - [STMicro STLink-v3 MINIE](https://www.st.com/en/development-tools/stlink-v3minie.html): (2MB/s).
+    - [STMicro STLink-v3 MINIE](https://www.st.com/en/development-tools/stlink-v3minie.html) and ST-Link V2/V2-1: (2MB/s).
+    - CMSIS-DAP v1/v2 / DAPLink via OpenOCD.
     - [Orbcode ORBTrace mini](https://orbcode.org/orbtrace-mini): SWO (6MB/s).
-    - Coredump via [CrashDebug](https://github.com/adamgreen/CrashDebug) with support for PX4 Hardfault logs.
+    - Coredump post-mortem replay via built-in pure-Python GDB RSP server or [CrashDebug](https://github.com/adamgreen/CrashDebug), with support for PX4 Hardfault logs.
 - Trace Probes: ITM/DWT/ETM over TRACE.
     - [Orbcode ORBTrace mini](https://orbcode.org/orbtrace-mini): (50MB/s).
 - [GDB Debugger](https://developer.arm.com/Tools%20and%20Software/GNU%20Toolchain).
@@ -45,10 +46,12 @@ emdbg is maintained by [@niklaut](https://github.com/niklaut) from
 - Logic Analyzer and Waveform Generator.
     - [Digilent Analog Discovery 2](https://digilent.com/reference/test-and-measurement/analog-discovery-2/start) via Python API.
     - [Glasgow Digital Interface Explorer](https://glasgow-embedded.org/) (planned).
-- Serial Protocols.
-    - NuttX NSH command prompt.
+- Serial & Network Console Protocols.
+    - NuttX NSH command prompt over UART, USB CDC-ACM, and Ethernet Telnet (`telnetd`).
 - Hardware configuration.
-    - [FMUv5x and FMUv6x](https://docs.px4.io/main/en/flight_controller/autopilot_pixhawk_standard.html).
+    - [FMUv5x, FMUv6x, FMUv6s, FMUv6C](https://docs.px4.io/main/en/flight_controller/autopilot_pixhawk_standard.html), plus generic ELF-symbol auto-detection for STM32F4/F7/H7 targets.
+- Model Context Protocol (MCP) Server (`emdbg.mcp` / `emdbg-mcp`).
+    - 23 stateful MCP tools for AI coding agents covering probe discovery, SWD flashing, atomic NuttX task backtraces, in-memory C++ uORB payload decoding & WorkQueue / PX4 parameter inspection, single-cycle `DWT->CYCCNT` profiling, Cortex-M7 Cache/MPU/DMA coherency & RTOS heap/ISR stack audits, NSH co-debugging, and non-blocking RTT/SWO streaming.
 
 A number of GDB and NSH scripting examples for test automation can be found in
 the `scripts` folder.
@@ -102,6 +105,8 @@ The latest version is hosted on PyPi and can be installed via pip:
 
 ```sh
 pip3 install emdbg
+# Or with Model Context Protocol (MCP) server support:
+pip3 install "emdbg[mcp]"
 ```
 
 You also need to install other command line tools depending on what you use:
@@ -124,6 +129,13 @@ For example, launching GDB with TUI using a J-Link debug probe:
 
 ```sh
 python3 -m emdbg.debug.gdb --elf path/to/firmware.elf --ui=tui jlink -device STM32F765II
+```
+
+Or checking environment readiness and starting the MCP server (`src/emdbg/mcp/README.md`):
+
+```sh
+python3 -m emdbg.mcp --doctor
+python3 -m emdbg.mcp
 ```
 
 

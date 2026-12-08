@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Add `emdbg.mcp` (`emdbg-mcp`) Model Context Protocol server with 23 stateful tools for PX4 / NuttX hardware and coredump debugging across ST-Link, CMSIS-DAP / DAPLink, J-Link, and CrashDebug, with per-client session isolation.
+- Add generic ELF metadata & MCU auto-detection (`emdbg.debug.presets`) supporting `STM32F427`, `STM32F765`, `STM32H723`, `STM32H743` (including `FMUv6s` and dual-bank `FMUv6C`), `STM32H745`, and `STM32H753`, plus `.px4board` / `board_config.h` pinout merging.
+- Add `px4_uorb` (`--decode` ring-buffer DWARF struct payload decoder), `px4_wq`, and `px4_params` GDB commands (`px4_system_io(view="uorb" | "wq" | "params")`) for live SWD and offline coredump inspection, plus unnamed NuttX `<socket>` / `<anon>` VFS inode labels.
+- Add built-in pure-Python Cortex-M + FPU Coredump GDB RSP server (`PythonCoredumpRspServer` in `emdbg.debug.crashdebug`) so offline `coredump*.txt` and `hardfault.log` replay works without requiring an external `CrashDebug` binary.
+- Add ARM Cortex-M `DWT->CYCCNT` single-cycle hardware profiler (`px4_perf(action="dwt_enable" | "dwt_read" | "dwt_measure_function" | "dwt_measure_between")`) supporting C/C++ functions, direct `EXC_RETURN` ISRs, and multi-sample min/avg/max cycle & µs/ns statistics.
+- Add `px4_cache_mpu`, `px4_dma`, and `px4_rtos` GDB commands and `emdbg.debug.px4.cortex_m` inspector (ARMv7-M core peripheral decoding for `SCB`/`MPU`/`CACHE`/`TCM`/`NVIC`/`SYSTICK`/`FPU`/`DWT`, STM32H7 & F4/F7 DMA/BDMA/MDMA coherency checks, and NuttX heap / ISR stack / `BASEPRI` auditing, supporting both NuttX 12.x `struct mm_heap_s *g_mmheap` pointer globals and static `g_mmheap` instances).
+- Make `px4_pshow` case-insensitive and prefix-tolerant for CMSIS-SVD lookups, and default `px4_coredump` to safe SRAM + SCB regions (`--peripherals` opt-in for destructive FIFO registers).
+- Harden GDB/MI startup (`set print pretty on`), vector-table MSP `$pc` reset guard, deterministic target-stack attach verification, positive `$pc`/`$sp`/`$lr` register-restoration checks on atomic task backtraces, hardware FPB/DWT comparator exhaustion rollback on auto-resume, primary-`symbol-file` lookup priority over auxiliary `bootloader.elf` (`symbol-file` reset on `target_flash`), GDB/MI mixed raw-UTF-8 + C1 octal source-path decoding, multi-TU `static constexpr px4::parameters` & host-side `DW_AT_const_value` lookup without target `malloc()`, STM32H7 D3 `DBGMCU` freeze addresses (`0x5C001034..0x5C001054`), fail-closed `PB3` SWO pin conflict protection, 32-bit aligned NVIC/SHPR reads, C++ `Namespace::Class::method` `px4_rbreak` & `inspect_eval`/`inspect_memory`/`breakpoint_manage` fallback, `.symtab` local ISR symbol resolution, and pointer-transparent NuttX semaphore priority-inheritance inspection.
+- Harden UART, USB CDC-ACM, and Ethernet Telnet NSH clients: initial prompt synchronization, pre-reset USB CDC file descriptor release with strict USB serial + USB interface (`-ifXX`) re-enumeration matching, quote-aware `;` compound splitting with timeout subcommand queueing, background polling, and stateful TCP-fragmented Telnet `IAC` parsing.
+- Harden `emdbg.analyze` (DWARF-5 & LTO `inline.py`, `hardfault.py` `MMFAR`/`BFAR` & STM32H7 `IDCODE` detection, `backtrace.py`, `callgraph.py`), `emdbg.bench` (`Fmu` / `Skynode`), `emdbg.patch`, and PEP 562 lazy top-level `emdbg` submodule loading.
+
 ## 1.8.1
 
 - Fix `px4_gpios` command.
