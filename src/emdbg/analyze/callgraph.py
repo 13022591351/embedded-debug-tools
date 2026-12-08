@@ -64,7 +64,7 @@ def callgraph_from_backtrace(backtraces: list[str],
 
     sources = set(nodes)
     sinks = set(nodes)
-    max_calls = max(edges.values())
+    max_calls = max(edges.values(), default=1)
     for source, sink, _ in edges.keys():
         sources.discard(sink)
         sinks.discard(source)
@@ -81,15 +81,16 @@ def callgraph_from_backtrace(backtraces: list[str],
                 kwargs.update({"borderWidth": 3, "color": "LightBlue"})
             elif node in sources:
                 kwargs.update({"borderWidth": 3, "color": "LightGreen"})
-            net.add_node(_n(node), label=node)
+            net.add_node(_n(node), **kwargs)
         for edge in sorted(edges):
             net.add_edge(_n(edge[0]), _n(edge[1]), label=edge[2], arrows="to")
         net.toggle_physics(True)
-        net.show(output_pyvis, notebook=False)
+        net.show(str(output_pyvis), notebook=False)
 
     if output_graphviz:
         output_graphviz = Path(output_graphviz)
         import graphviz
+        import subprocess
         dot = graphviz.Digraph()
         for node in sorted(nodes):
             frame = nodes[node]
@@ -98,7 +99,7 @@ def callgraph_from_backtrace(backtraces: list[str],
                 "URL": f"subl://open?url={Path(frame.filename).absolute()}&line={frame.line}",
             }
             for pattern, style in BacktraceClass.COLORS.items():
-                if re.search(pattern, node):
+                if re.search(pattern, frame.function_name) or re.search(pattern, node):
                     kwargs.update(style)
             if node in sinks:
                 kwargs.update({"style": "bold,filled", "fillcolor": "LightBlue"})
@@ -109,10 +110,10 @@ def callgraph_from_backtrace(backtraces: list[str],
             dot.edge(_n(edge[0]), _n(edge[1]), label=edge[2] or str(edges[edge]),
                      penwidth=str(max(edges[edge]/max_calls * 10, 0.5)))
         output_dot = output_graphviz.with_suffix(".dot")
-        output_dot.write_text(dot.source)
+        output_dot.write_text(dot.source, encoding="utf-8")
         if output_graphviz.suffix == ".svg":
-            os.system(f"dot -Tsvg -o {output_graphviz} {output_dot}")
-            os.system(f"rm {output_dot}")
+            subprocess.run(["dot", "-Tsvg", "-o", str(output_graphviz), str(output_dot)], check=True)
+            output_dot.unlink(missing_ok=True)
 
 
 # -----------------------------------------------------------------------------

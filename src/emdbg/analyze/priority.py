@@ -86,7 +86,7 @@ def summarize_semaphore_boostlog(logfile: Path) -> str:
         return int((statistics.fmean(values) if len(values) else 0) / 1e3)
     def _stdev(values):
         if len(values) >= 2: return int(statistics.stdev(values) / 1e3)
-        return values[0] if len(values) else 0
+        return 0
 
     diffs = [n.uptime - p.uptime for p,n in itertools.pairwise(ops)]
     prios.append(["All", len(ops), _mean(diffs), _stdev(diffs)])
@@ -114,17 +114,18 @@ def summarize_semaphore_boostlog(logfile: Path) -> str:
     tasks = defaultdict(list)
     for op in ops:
         tasks[op.task].append(op)
+    total_boost_up = len(boost_up)
     task_prios = [[
             task,
-            boosts := sum(1 for o in ops if o if o.operation == "_/"),
-            f"{boosts * 100 / len(boost_up):.1f}",
-            min(o.prio_from for o in ops),
-            max_prio := max(o.prio_to for o in ops),
-            ", ".join(sorted({o.reason for o in ops if o.reason is not None})),
-            sum(1 for o in ops if o if o.operation == "_/" and o.prio_to == max_prio),
-            ", ".join(sorted({o.reason for o in ops if o.reason is not None and o.prio_to == max_prio}))
+            boosts := sum(1 for o in t_ops if o and o.operation == "_/"),
+            f"{(boosts * 100 / total_boost_up) if total_boost_up else 0.0:.1f}",
+            min(o.prio_from for o in t_ops),
+            max_prio := max(o.prio_to for o in t_ops),
+            ", ".join(sorted({o.reason for o in t_ops if o.reason is not None})),
+            sum(1 for o in t_ops if o and o.operation == "_/" and o.prio_to == max_prio),
+            ", ".join(sorted({o.reason for o in t_ops if o.reason is not None and o.prio_to == max_prio}))
         ]
-        for task, ops in tasks.items()]
+        for task, t_ops in tasks.items()]
     task_prios.sort(key=lambda t: (t[4], t[3], t[0], t[1]))
     output.append("")
     output.append(format_table(fmtstr, header, task_prios))

@@ -2,6 +2,8 @@
 # Copyright (c) 2024, Auterion AG
 # SPDX-License-Identifier: BSD-3-Clause
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -43,11 +45,11 @@ class SectionType(Enum):
     """
     The `SectionType` describes what kind of type a linker section is.
     """
-    text = 0,
-    rodata = 1,
-    bss = 2,
-    data = 3,
-    debug = 4,
+    text = 0
+    rodata = 1
+    bss = 2
+    data = 3
+    debug = 4
     unknown = 5
 
 
@@ -226,6 +228,7 @@ if __name__ == "__main__":
         help="Path to the map file. It is used to remove sections that got removed by the linker from the analysis results."
     )
     parser.add_argument(
+        "-t",
         "--type-filter",
         help="Comma separated list of section types to filter for. For example '-t rodata,text' would only show rodata and text sections."
     )

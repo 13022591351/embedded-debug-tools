@@ -67,19 +67,26 @@ def convert(log: str) -> str:
     regs = {r: _UNKNOWN_MEM for r in _UNKNOWN_REGS}
     fault_regs = {}
     for line in lines:
-        if len(reg_matches := re.findall(r" (r\d+|sp|lr|pc|xpsr|basepri|control|primask):\[?(0x[0-9a-f]+)]?", line)):
+        if len(reg_matches := re.findall(r"(?:^|\s)(r\d+|sp|lr|pc|xpsr|msp|psp|fpscr|faultmask|basepri|control|primask):\s*\[?(0x[0-9a-fA-F]+)]?", line, re.IGNORECASE)):
             for reg, val in reg_matches:
-                regs[reg] = int(val, 16)
-                if reg == "sp":
-                    regs["msp"] = regs["sp"]
-                    regs["psp"] = regs["sp"]
+                r_low = reg.lower()
+                regs[r_low] = int(val, 16)
+                if r_low == "sp":
+                    if regs["msp"] == _UNKNOWN_MEM:
+                        regs["msp"] = regs["sp"]
+                    if regs["psp"] == _UNKNOWN_MEM:
+                        regs["psp"] = regs["sp"]
 
-        if len(fault_matches := re.findall(r" (c|h|d|mm|b|a|ab)fsr:\[?(0x[0-9a-f]+)]?", line)):
-            for reg, val in fault_matches:
-                fault_regs[reg] = int(val, 16)
+        if len(fsr_matches := re.findall(r"(?:^|\s)(c|h|d|a|ab)fsr:\s*\[?(0x[0-9a-fA-F]+)]?", line, re.IGNORECASE)):
+            for reg, val in fsr_matches:
+                fault_regs[reg.lower()] = int(val, 16)
 
-        m_base = re.match(r"^(0x[0-9a-f]+)\s(0x[0-9a-f]+).*$", line)
-        m_correlated = re.match(r"^(0x[0-9a-f]+)\s0x[0-9a-f]+ -> \[(0x[0-9a-f]+)].*$", line)
+        if len(far_matches := re.findall(r"(?:^|\s)(mm|b)far:\s*\[?(0x[0-9a-fA-F]+)]?", line, re.IGNORECASE)):
+            for reg, val in far_matches:
+                fault_regs[reg.lower()] = int(val, 16)
+
+        m_base = re.match(r"^(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+).*$", line)
+        m_correlated = re.match(r"^(0x[0-9a-fA-F]+)\s+0x[0-9a-fA-F]+ -> \[(0x[0-9a-fA-F]+)].*$", line)
 
         m = m_correlated or m_base
 
@@ -88,10 +95,17 @@ def convert(log: str) -> str:
             val = int(m.group(2), 16)
             known_mems[addr] = val
 
-    # FIXME: hardcoded for FMUv5x (STM32F765)
-    known_mems[0xE004_2000] = 0x10030451
-    # FIXME: hardcoded for FMUv6x (STM32H753)
-    known_mems[0x5C00_1000] = 0x10030450
+    is_stm32h7 = (
+        "ab" in fault_regs
+        or any(0x2400_0000 <= a < 0x3900_0000 for a in known_mems)
+        or (regs["sp"] != _UNKNOWN_MEM and 0x2400_0000 <= regs["sp"] < 0x3900_0000)
+    )
+    if is_stm32h7:
+        known_mems[0xE004_2000] = 0
+        known_mems[0x5C00_1000] = 0x20030450
+    else:
+        known_mems[0xE004_2000] = 0x10030451
+        known_mems[0x5C00_1000] = 0
 
     # CPUID
     known_mems[0xE000_ED00] = 0x411fc270
@@ -135,11 +149,11 @@ if __name__ == "__main__":
         "-o",
         type=Path,
         default=None,
-        help="The GDB log containing the semaphore boost trace.")
+        help="Output CrashDebug coredump file path (default: `<log>_coredump.txt`).")
     args = parser.parse_args()
 
     if (outfile := args.output) is None:
-        outfile = args.log.with_suffix("_coredump.txt")
+        outfile = args.log.with_name(f"{args.log.stem}_coredump.txt")
 
     outfile.write_text(convert(args.log.read_text()))
 

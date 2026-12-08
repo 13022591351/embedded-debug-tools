@@ -40,12 +40,13 @@ if __name__ == "__main__":
             help="The backtrace class to use.")
 
     args, backend = _arguments("Generate call graphs of a function or memory location", _modifier)
-    print(f"Logging for: {', '.join(args.commands)}")
+    commands = args.commands or []
+    print(f"Logging for: {', '.join(commands)}")
 
-    calltrace = "".join(filter(lambda c: re.match(r"[\w\d]", c), '_'.join(args.commands)))
+    calltrace = "".join(filter(lambda c: re.match(r"[\w\d]", c), '_'.join(commands)))
     calltrace = Path(f"{args.log_prefix}_{calltrace}.txt")
     with emdbg.bench.fmu(args.px4_dir, args.target, backend=backend, upload=False) as bench:
-        for ex in args.commands:
+        for ex in commands:
             bench.gdb.execute(ex)
             if any(ex.startswith(b) for b in ["break ", "watch ", "awatch ", "rwatch "]):
                 bench.gdb.execute("px4_commands_backtrace")

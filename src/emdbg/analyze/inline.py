@@ -177,15 +177,15 @@ class InlineAnalyzer:
                 line_program = dwarf_info.line_program_for_CU(CU)
 
                 if line_program is None:
-                    _LOGGER.warning("CU @ {CU.cu_offset} DWARF info is missing line program. Skipping CU.")
+                    _LOGGER.warning(f"CU @ {CU.cu_offset} DWARF info is missing line program. Skipping CU.")
                     continue
 
                 top_die = CU.get_top_DIE()
-                self.die_get_inlined_rec(top_die, line_program, range_lists)
+                self.die_get_inlined_rec(top_die, line_program, range_lists, dwarf_info)
         return self.raw_inlined_to_output()
 
 
-    def die_get_inlined_rec(self, die: DIE, line_program: LineProgram, range_lists: RangeLists):
+    def die_get_inlined_rec(self, die: DIE, line_program: LineProgram, range_lists: RangeLists, dwarf_info=None):
         """
         Recursively traverse all DIEs of a given top DIE and extract information about inlined functions.
 
@@ -193,15 +193,26 @@ class InlineAnalyzer:
         :param line_program: `LineProgram` extracted from the DWARF debugging data.
         :param range_lists: `RangeLists` extracted from the DWARF debugging data.
         """
-        if die.tag == "DW_TAG_inlined_subroutine" and {"DW_AT_call_file"} <= die.attributes.keys():
+        if (
+            die.tag == "DW_TAG_inlined_subroutine"
+            and {"DW_AT_call_file", "DW_AT_call_line", "DW_AT_abstract_origin"} <= die.attributes.keys()
+        ):
             call_file = self.get_file_name(die.attributes["DW_AT_call_file"].value, line_program)
             call_line = die.attributes["DW_AT_call_line"].value
             size = self.get_size(die, range_lists)
 
-            decl_die = self.resolve_die_ref(die, die.cu.cu_offset + die.attributes["DW_AT_abstract_origin"].value)
+            if hasattr(die, "get_DIE_from_attribute"):
+                decl_die = die.get_DIE_from_attribute("DW_AT_abstract_origin")
+            else:
+                decl_die = self.resolve_die_ref(die, die.cu.cu_offset + die.attributes["DW_AT_abstract_origin"].value)
 
             if {"DW_AT_decl_file", "DW_AT_decl_line"} <= decl_die.attributes.keys():
-                decl_file = self.get_file_name(decl_die.attributes["DW_AT_decl_file"].value, line_program)
+                decl_lp = (
+                    dwarf_info.line_program_for_CU(decl_die.cu)
+                    if (dwarf_info is not None and decl_die.cu is not die.cu)
+                    else line_program
+                ) or line_program
+                decl_file = self.get_file_name(decl_die.attributes["DW_AT_decl_file"].value, decl_lp)
                 decl_line = decl_die.attributes["DW_AT_decl_line"].value
                 translation_unit_name = self.get_translation_unit_name(die)
 
@@ -210,7 +221,7 @@ class InlineAnalyzer:
 
         # Recurse into the DIE children
         for child in die.iter_children():
-                self.die_get_inlined_rec(child, line_program, range_lists)
+            self.die_get_inlined_rec(child, line_program, range_lists, dwarf_info)
 
 
     def get_file_name(self, file_idx: int, line_program: LineProgram) -> Path:
@@ -224,15 +235,29 @@ class InlineAnalyzer:
                  contains the relevant data. Otherwise, only the file name without path will be returned.
         """
         lp_header = line_program.header
+        is_dwarf5 = int(lp_header.get("version", 4)) >= 5
         file_entries = lp_header["file_entry"]
-        file_entry = file_entries[file_idx - 1]
+        entry_idx = file_idx if is_dwarf5 else (file_idx - 1)
+        if entry_idx < 0 or entry_idx >= len(file_entries):
+            return Path(f"<file_{file_idx}>")
+        file_entry = file_entries[entry_idx]
         dir_index = file_entry["dir_index"]
+        name_str = file_entry.name.decode(errors="replace") if isinstance(file_entry.name, (bytes, bytearray)) else str(file_entry.name)
 
-        if dir_index == 0:
-            return Path(file_entry.name.decode())
+        inc_dirs = lp_header.get("include_directory") or []
+        if is_dwarf5:
+            if 0 <= dir_index < len(inc_dirs):
+                d_raw = inc_dirs[dir_index]
+                d_str = d_raw.decode(errors="replace") if isinstance(d_raw, (bytes, bytearray)) else str(d_raw)
+                return Path(d_str) / name_str
+            return Path(name_str)
 
-        directory = lp_header["include_directory"][dir_index - 1]
-        return Path(directory.decode()) / file_entry.name.decode()
+        if dir_index == 0 or dir_index - 1 >= len(inc_dirs):
+            return Path(name_str)
+
+        d_raw = inc_dirs[dir_index - 1]
+        d_str = d_raw.decode(errors="replace") if isinstance(d_raw, (bytes, bytearray)) else str(d_raw)
+        return Path(d_str) / name_str
 
     def get_translation_unit_name(self, die: DIE) -> str:
         """
@@ -260,13 +285,20 @@ class InlineAnalyzer:
 
         :return: on success, the size of the DIE. Otherwise, `0` will be returned.
         """
-        if {"DW_AT_high_pc"} <= die.attributes.keys():
-            return die.attributes["DW_AT_high_pc"].value
-        if {"DW_AT_ranges"} <= die.attributes.keys():
+        if "DW_AT_high_pc" in die.attributes:
+            high_attr = die.attributes["DW_AT_high_pc"]
+            if high_attr.form == "DW_FORM_addr" or "addr" in str(high_attr.form):
+                low_pc = die.attributes["DW_AT_low_pc"].value if "DW_AT_low_pc" in die.attributes else 0
+                return max(0, int(high_attr.value) - int(low_pc))
+            return int(high_attr.value)
+        if "DW_AT_ranges" in die.attributes:
             if range_lists is None:
                 raise ValueError(f"DWARF info is missing debug ranges, which is required for DIE: {die}.")
 
-            range_list = range_lists.get_range_list_at_offset(die.attributes["DW_AT_ranges"].value)
+            try:
+                range_list = range_lists.get_range_list_at_offset(die.attributes["DW_AT_ranges"].value, cu=die.cu)
+            except TypeError:
+                range_list = range_lists.get_range_list_at_offset(die.attributes["DW_AT_ranges"].value)
             size = 0
             for entry in range_list:
                 if isinstance(entry, RangeEntry):

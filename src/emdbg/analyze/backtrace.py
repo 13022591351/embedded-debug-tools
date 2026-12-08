@@ -16,21 +16,35 @@ class Frame:
         """
         self.is_valid = False
         self.description = description
-        if match := re.match(r"#(\d+) +(?:0x.+? in )?(.+)\((.*?)\) at (.+?):(\d+)", description):
+        self.index = -1
+        self.function_name = ""
+        self.args = ""
+        self.filename = ""
+        self.line = ""
+        self.function = ""
+        self.location = ""
+        self._unique_location = ""
+        if match := re.match(r"#(\d+) +(?:0x.+? in )?(.+?)\s*\((.*?)\) at (.+?):(\d+)", description):
             self.index = int(match.group(1))
-            self.function_name = match.group(2)
+            self.function_name = match.group(2).strip()
             self.args = match.group(3)
             self.filename = match.group(4)
             self.line = match.group(5)
             self.is_valid = True
             self.function = f"{self.function_name}({self.args})"
-            self.location = f"{Path(self.filename).relative_to(Path().cwd())}:{self.line}"
+            try:
+                rel_path = Path(self.filename).relative_to(Path.cwd())
+            except ValueError:
+                rel_path = Path(self.filename)
+            self.location = f"{rel_path}:{self.line}"
             self._unique_location = self.function + "\n" + self.location
 
     def __hash__(self) -> int:
-        return hash(self._node)
+        return hash((self.function, self.filename))
 
-    def __eq__(self, other) -> int:
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, Frame):
+            return False
         return self.function == other.function and self.filename == other.filename
 
     def __repr__(self) -> str:
@@ -61,7 +75,7 @@ class Backtrace:
         self.frames = [f for f in frames if f.is_valid]
         self.is_valid = len(self.frames)
         if self.is_valid:
-            funcs = {f.function for f in self.frames}
+            funcs = {f.function_name for f in self.frames}
             for name, pattern in self.EDGES.items():
                 if any(re.search(pattern, f) for f in funcs):
                     self.type = name
