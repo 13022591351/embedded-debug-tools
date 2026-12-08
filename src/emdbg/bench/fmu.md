@@ -72,9 +72,9 @@ with emdbg.bench.fmu(px4_dir, target, nsh_serial) as bench:
     # interrupt and automatically continue
     with bench.gdb.interrupt_continue():
         # Print the task list and cpu load
-        print(emdbg.debug.px4.all_tasks_as_table(bench.gdb))
+        print(bench.gdb.execute("px4_tasks", to_string=True))
         # Dump the core
-        bench.gdb.coredump()
+        bench.coredump()
     bench.sleep(10)
     # interrupt at the end
     bench.gdb.interrupt_and_wait()
@@ -95,7 +95,7 @@ directly with the debug backend of your choice:
 
 ```sh
 python3 -m emdbg.bench.fmu --px4-dir path/to/PX4-Autopilot \
-    --target px4_fmu-v5x_default -ui tui --stlink
+    --target px4_fmu-v5x_default --ui tui --stlink
 
 python3 -m emdbg.bench.fmu --px4-dir path/to/PX4-Autopilot \
     --target px4_fmu-v6x_default --coredump px4_hardfault.log

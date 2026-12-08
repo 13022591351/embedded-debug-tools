@@ -48,7 +48,7 @@ def fuzz(out_dir: Path, px4_dir: Path, target: str, nsh: str, start: int):
                 print(malloc_backtrace)
 
             # unless the NULL malloc is
-            lines = bench.nsh.read_lines()
+            lines = (bench.nsh.read_lines() or "").splitlines()
             print("\n".join(l for l in lines if l.startswith("ERROR ")))
 
             if out_dir:
@@ -94,11 +94,11 @@ def analyze(log_dir: Path):
     emdbg.analyze.callgraph_from_backtrace(bts_hardfault, emdbg.analyze.Backtrace,
                              output_graphviz="malloc_hardfaults_trace.svg")
 
-    bts_error = [re.split(r"#\d+ 0x00000000 in ??|Breakpoint", t)[0] for t in logs_error.values()]
+    bts_error = [re.split(r"#\d+ 0x00000000 in \?\?|Breakpoint", t)[0] for t in logs_error.values()]
     emdbg.analyze.callgraph_from_backtrace(bts_error, emdbg.analyze.Backtrace,
                              output_graphviz="malloc_error.svg")
 
-    bts_silent = [re.split(r"#\d+ 0x00000000 in ??|Breakpoint", t)[0] for t in logs_silent.values()]
+    bts_silent = [re.split(r"#\d+ 0x00000000 in \?\?|Breakpoint", t)[0] for t in logs_silent.values()]
     emdbg.analyze.callgraph_from_backtrace(bts_silent, emdbg.analyze.Backtrace,
                              output_graphviz="malloc_silent.svg")
 
@@ -127,6 +127,7 @@ if __name__ == "__main__":
         help="The PX4 root directory you are working on.")
     fuzz_parser.add_argument(
         "--target",
+        default="px4_fmu-v5x",
         help="The target you want to debug.")
     fuzz_parser.add_argument(
         "--nsh",
@@ -145,5 +146,5 @@ if __name__ == "__main__":
     if args.task == "fuzz":
         fuzz(args.out_dir, args.px4_dir, args.target, args.nsh, args.start)
     elif args.task == "analyze":
-        analyze(args.out_dir)
+        analyze(args.out_dir or Path("."))
 

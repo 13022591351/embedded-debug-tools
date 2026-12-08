@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import time
-from yoctopuce.yocto_api import YAPI, YRefParam, YModule
-from yoctopuce.yocto_relay import YRelay
 from contextlib import contextmanager
 from .base import Base
 import logging
 LOGGER = logging.getLogger("power:yocto")
 YOCTO_HUB_COUNT = 0
+
+
+def _load_yocto_sdk():
+    from yoctopuce.yocto_api import YAPI, YRefParam
+    from yoctopuce.yocto_relay import YRelay
+    return YAPI, YRefParam, YRelay
 
 
 class YoctopuceException(Exception):
@@ -27,19 +31,23 @@ def _yoctopuce_hub(location=None):
     :raises `YoctopuceException`: if hub cannot be registered.
     """
     global YOCTO_HUB_COUNT
+    YAPI, YRefParam, _ = _load_yocto_sdk()
+    registered = False
     try:
         LOGGER.info("Starting...")
         errmsg = YRefParam()
         if YAPI.RegisterHub(location or "usb", errmsg) != YAPI.SUCCESS:
             raise YoctopuceException("Yoctopuce RegisterHub failed!", errmsg)
         YOCTO_HUB_COUNT += 1
+        registered = True
         yield
     finally:
         LOGGER.debug("Stopping.")
-        if YOCTO_HUB_COUNT > 0:
-            YOCTO_HUB_COUNT -= 1
-        if YOCTO_HUB_COUNT == 0:
-            YAPI.FreeAPI()
+        if registered:
+            if YOCTO_HUB_COUNT > 0:
+                YOCTO_HUB_COUNT -= 1
+            if YOCTO_HUB_COUNT == 0:
+                YAPI.FreeAPI()
 
 
 @contextmanager
@@ -65,6 +73,7 @@ def relay(channel: int = 0, inverted: bool = False, relay=None, location=None):
 
 def _first_yoctopuce_relay(channel=0):
     """Finds the right channel"""
+    _, _, YRelay = _load_yocto_sdk()
     relay = YRelay.FirstRelay()
     if relay is None:
         raise YoctopuceException("No relay connected!")
@@ -93,6 +102,7 @@ class Relay(Base):
         :raises `YoctopuceException`: if relay is not connected, not online or cannot be found.
         """
         super().__init__()
+        _, _, YRelay = _load_yocto_sdk()
         self.relay = relay or _first_yoctopuce_relay(channel)
         self.channel = channel
         self._map = (YRelay.STATE_B, YRelay.STATE_A) if inverted else (YRelay.STATE_A, YRelay.STATE_B)
@@ -125,9 +135,9 @@ if __name__ == "__main__":
         help="Location of Yoctopuce hub.")
     parser.add_argument(
         "--time",
-        type=int,
-        default=1,
-        help="Location of Yoctopuce hub.")
+        type=float,
+        default=1.0,
+        help="Delay in seconds after switching relay state.")
     parser.add_argument(
         "-v",
         dest="verbosity",
@@ -136,7 +146,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     emdbg.logger.configure(args.verbosity)
 
-    with relay(args.channel, args.inverted, args.location) as pwr:
+    with relay(args.channel, args.inverted, location=args.location) as pwr:
         if args.command == "on":
             pwr.on(args.time)
         elif args.command == "off":

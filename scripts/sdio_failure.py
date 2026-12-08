@@ -53,7 +53,8 @@ if __name__ == "__main__":
         bench.sleep(1)
 
         bench.gdb.interrupt_and_wait()
-        LOGGER.info("\n" + emdbg.debug.px4.all_tasks_as_table(bench.gdb))
+        tasks_out = bench.gdb.execute("px4_tasks", to_string=True) or ""
+        LOGGER.info("\n" + tasks_out)
         idle_task = next(t for t in emdbg.debug.px4.all_tasks(bench.gdb) if t.pid == 0)
         if idle_task.load.relative < 0.1:
             LOGGER.error("Idle task is starved, dumping core for analysis!")

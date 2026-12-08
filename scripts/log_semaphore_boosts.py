@@ -3,6 +3,7 @@
 
 import os, sys, time
 
+import re
 import emdbg
 import argparse
 import logging
@@ -66,6 +67,8 @@ if __name__ == "__main__":
         bench.gdb.continue_nowait()
 
         # Start MAVSDK Stress tester
+        rootdir = Path(__file__).resolve().parents[1]
+        sproc = None
         try:
             sproc = subprocess.Popen("(cd ext/arm_disarm_stresstest/build && ./arm_disarm_stresstest udp://:14550)",
                                      start_new_session=True, cwd=rootdir, shell=True)
@@ -75,7 +78,7 @@ if __name__ == "__main__":
             # collect boost log now
             bench.sleep(args.sample, check_subprocess)
         finally:
-            if sproc.poll() is None:
+            if sproc is not None and sproc.poll() is None:
                 os.killpg(os.getpgid(sproc.pid), signal.SIGINT)
 
         # halt the debugger and stop logging
@@ -92,5 +95,6 @@ if __name__ == "__main__":
         print(summary)
         # Convert log to call graph
         if args.type == "debugger":
-            emdbg.analyze.callgraph_from_backtrace(boost_log, emdbg.analyze.SemaphoreBacktrace,
+            bts = re.split(r"(?:Breakpoint|Hardware .*?watchpoint) \d", emdbg.analyze.utils.read_gdb_log(boost_log))
+            emdbg.analyze.callgraph_from_backtrace(bts, emdbg.analyze.SemaphoreBacktrace,
                                                       output_graphviz=boost_log.with_suffix(".svg"))

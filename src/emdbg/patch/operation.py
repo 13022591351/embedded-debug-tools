@@ -28,7 +28,7 @@ class CopyOperation:
     Note that you can set `src` to `None` if you want to remove a file inside
     the repository.
     """
-    PATCH_STORE = _repopath(".patch_store")
+    PATCH_STORE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "emdbg" / "patch_store"
 
     def __init__(self, source: Path, destination: Path):
         """
@@ -70,6 +70,9 @@ class CopyOperation:
             LOGGER.debug(f"Copying {self._src} -> {self._dst}")
             self._dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(self._src, self._dst)
+        else:
+            LOGGER.debug(f"Removing {self._dst}")
+            self._dst.unlink(missing_ok=True)
         return True
 
     def undo(self) -> bool:
@@ -110,22 +113,26 @@ class PatchOperation:
         """
         self._root = Path(root).absolute().resolve()
         self._patch = Path(patch).absolute().resolve()
-        self._cmd = "patch --strip=1 --forward --ignore-whitespace --reject-file=- " \
-                    f"--posix --directory={self._root} --input={self._patch} --silent"
-        self._cmd_rev = self._cmd + " --reverse"
-        self._cmd_check = " --dry-run"
+        if not self._patch.is_file():
+            raise ValueError(f"Patch file does not exist: {self._patch}")
+        self._cmd = [
+            "patch", "--strip=1", "--forward", "--ignore-whitespace", "--reject-file=-",
+            "--posix", f"--directory={self._root}", f"--input={self._patch}", "--silent",
+        ]
+        self._cmd_rev = [*self._cmd, "--reverse"]
+        self._cmd_check = ["--dry-run"]
 
     def test_do(self) -> bool:
-        cmd_check = self._cmd + self._cmd_check
-        if subprocess.run(cmd_check, shell=True).returncode:
-            LOGGER.debug(cmd_check)
+        cmd_check = [*self._cmd, *self._cmd_check]
+        if subprocess.run(cmd_check, check=False).returncode:
+            LOGGER.debug(" ".join(cmd_check))
             return False
         return True
 
     def test_undo(self) -> bool:
-        cmd_check = self._cmd_rev + self._cmd_check
-        if subprocess.run(cmd_check, shell=True).returncode:
-            LOGGER.debug(cmd_check)
+        cmd_check = [*self._cmd_rev, *self._cmd_check]
+        if subprocess.run(cmd_check, check=False).returncode:
+            LOGGER.debug(" ".join(cmd_check))
             return False
         return True
 
@@ -137,8 +144,8 @@ class PatchOperation:
         """
         LOGGER.debug(f"Applying patch {self._patch}")
         if not self.test_do(): return False
-        LOGGER.debug(self._cmd)
-        return not subprocess.run(self._cmd, shell=True).returncode
+        LOGGER.debug(" ".join(self._cmd))
+        return not subprocess.run(self._cmd, check=False).returncode
 
     def undo(self) -> bool:
         """
@@ -148,8 +155,8 @@ class PatchOperation:
         """
         LOGGER.debug(f"Reverting patch {self._patch}")
         if not self.test_undo(): return False
-        LOGGER.debug(self._cmd_rev)
-        return not subprocess.run(self._cmd_rev, shell=True).returncode
+        LOGGER.debug(" ".join(self._cmd_rev))
+        return not subprocess.run(self._cmd_rev, check=False).returncode
 
     def __repr__(self) -> str:
         return f"Patch({self._patch.name})"
@@ -211,8 +218,8 @@ class PatchManager:
         # restore repository
         ```
         """
+        self.do()
         try:
-            self.do()
             yield
         finally:
             self.undo()

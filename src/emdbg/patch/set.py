@@ -9,13 +9,14 @@ def _data(file: str) -> Path:
     return Path(__file__).parent / "data" / file
 
 
-def semaphore_boostlog(px4_root: Path) -> PatchManager:
+def semaphore_boostlog(px4_root: Path | str) -> PatchManager:
     """
     Enable runtime logging of task priority boosting through semaphores.
     This adds a lock-free 32 slot buffer containing task and priority information
     that is written from inside the kernel and read in the PX4 logger module,
     which logs it out to the NSH.
     """
+    px4_root = Path(px4_root)
     operations = [
         PatchOperation(px4_root, _data("semaphore_boostlog.patch")),
         CopyOperation(_data("sem_boostlog.c"),
@@ -36,7 +37,8 @@ def reduce_firmware_size_v5x(px4_root: Path) -> PatchManager:
     return PatchManager("Make the Firmware fit on the FMUv5x Flash", operations)
 
 
-def _nuttx_tracing_itm(px4_root: Path) -> list:
+def _nuttx_tracing_itm(px4_root: Path | str) -> list:
+    px4_root = Path(px4_root)
     operations = [
         CopyOperation(_data("itm.h"),
                       px4_root / "platforms/nuttx/NuttX/nuttx/include/nuttx/itm/itm.h"),

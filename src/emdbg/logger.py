@@ -34,6 +34,7 @@ def configure(verbosity: int = None):
 
     # TODO: Custom logger configuration for only the emdbg module
     logging.basicConfig(level=LEVEL)
+    logging.getLogger().setLevel(LEVEL)
 
     # Disable some particularly chatty modules
     logging.getLogger("pygdbmi.IoManager").setLevel(logging.INFO)

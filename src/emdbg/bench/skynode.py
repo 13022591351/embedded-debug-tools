@@ -16,12 +16,12 @@ class Skynode(Fmu):
     """
     Skynode Debug Bench with Logic Analyzer and Power relay
     """
-    def __init__(self, elf: Path,
+    def __init__(self, target: str, elf: Path,
                  gdb: "emdbg.debug.remote.gdb.Interface",
-                 nsh: "emdbg.serial.protocol.Nsh" = None,
+                 nsh: "emdbg.serial.protocol.CommandPrompt" = None,
                  power: "emdbg.power.base.Base" = None,
                  io: "emdbg.io.digilent.Digilent" = None):
-        super().__init__(elf, gdb, nsh, power, io)
+        super().__init__(target, elf, gdb, nsh, power, io)
 
         if self.io is not None:
             self.sdio_cmd = self.io.gpio(0)

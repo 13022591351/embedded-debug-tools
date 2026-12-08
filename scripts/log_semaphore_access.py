@@ -65,7 +65,7 @@ if __name__ == "__main__":
         if args.log is None:
             boost_log = emdbg.utils.add_datetime(boost_log)
         with emdbg.bench.skynode(args.px4_dir, args.target, args.nsh) as bench:
-            bench.gdb.execute(f"px4_calltrace_semaphore {semaphore}")
+            bench.gdb.execute(f"px4_calltrace_semaphore {hex(semaphore)}")
             bench.gdb.execute(f"px4_log_start {boost_log}")
             bench.gdb.continue_nowait()
 
@@ -74,6 +74,7 @@ if __name__ == "__main__":
             # halt the debugger and stop logging
             bench.gdb.interrupt_and_wait()
             bench.gdb.execute("px4_log_stop")
-            emdbg.analyze.callgraph_from_backtrace(boost_log, emdbg.analyze.SemaphoreBacktrace,
+            bts = re.split(r"(?:Breakpoint|Hardware .*?watchpoint) \d", emdbg.analyze.utils.read_gdb_log(boost_log))
+            emdbg.analyze.callgraph_from_backtrace(bts, emdbg.analyze.SemaphoreBacktrace,
                                                       output_graphviz=boost_log.with_suffix(".svg"))
         time.sleep(2)

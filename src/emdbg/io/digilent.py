@@ -2,10 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from __future__ import annotations
-from pydwf import DwfLibrary
-from pydwf.utilities import openDwfDevice
 from contextlib import contextmanager
-from functools import lru_cache
 import enum
 import logging
 
@@ -19,6 +16,9 @@ def analog_discovery(identifier: str):
 
     :param identifier: serial number of the device to connect to.
     """
+    from pydwf import DwfLibrary
+    from pydwf.utilities import openDwfDevice
+
     global _DWF
     if _DWF is None:
         _DWF = DwfLibrary()
@@ -54,7 +54,7 @@ class DigilentPin:
         """
         Logic level of the pin, for input and output.
         """
-        Low = 0,
+        Low = 0
         High = 1
 
     def __init__(self, dio, mask: int):
@@ -85,13 +85,13 @@ class DigilentPin:
             output state. Use `read()` for that instead.
         :return: `True` if the pin output state is set high.
         """
-        return self.dio.outputGet() & self.mask
+        return bool(self.dio.outputGet() & self.mask)
 
     def is_output(self) -> bool:
         """
         :return: `True` if pin is configured as output.
         """
-        return self.dio.outputEnableGet() & self.mask
+        return bool(self.dio.outputEnableGet() & self.mask)
 
     def set_output(self, config: Config = None, level: Level = None):
         """
@@ -150,7 +150,7 @@ class DigilentPin:
         """
         :return: the actual input state of the pin.
         """
-        return self.dio.inputStatus() & self.mask
+        return bool(self.dio.inputStatus() & self.mask)
 
 # -----------------------------------------------------------------------------
 class Digilent:
@@ -164,14 +164,18 @@ class Digilent:
         :param device: DWF device
         """
         self.dwf = device
+        self._pins: dict[int, DigilentPin] = {}
 
-    @lru_cache(100)
     def gpio(self, position: int) -> DigilentPin:
         """
         Creates a pin abstraction.
         :param position: Pin number
         """
-        return DigilentPin(self.dwf.digitalIO, 1 << position)
+        pin = self._pins.get(position)
+        if pin is None:
+            pin = DigilentPin(self.dwf.digitalIO, 1 << position)
+            self._pins[position] = pin
+        return pin
 
     def _info_digital_io(self):
         info = ["",

@@ -3,21 +3,21 @@
 
 define px4_commands_backtrace
     commands
-        printf "%10uus> Task=%.25s\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), ((struct tcb_s *)g_readytorun->head)->name
+        printf "%10uus> Task=%.25s\n", $px4_uptime_us(), ((struct tcb_s *)g_readytorun->head)->name
         px4_backtrace
         continue
     end
 end
 define px4_commands_backtrace10
     commands
-        printf "%10uus> Task=%.25s\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), ((struct tcb_s *)g_readytorun->head)->name
+        printf "%10uus> Task=%.25s\n", $px4_uptime_us(), ((struct tcb_s *)g_readytorun->head)->name
         px4_backtrace
         continue 10
     end
 end
 define px4_commands_backtrace100
     commands
-        printf "%10uus> Task=%.25s\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), ((struct tcb_s *)g_readytorun->head)->name
+        printf "%10uus> Task=%.25s\n", $px4_uptime_us(), ((struct tcb_s *)g_readytorun->head)->name
         px4_backtrace
         continue 100
     end
@@ -62,13 +62,6 @@ define px4_calltrace_uart
     px4_breaktrace100 up_serialout
 end
 
-define px4_calltrace_uart
-    px4_breaktrace up_dma_setup
-    px4_breaktrace up_setup
-    px4_breaktrace100 up_serialin
-    px4_breaktrace100 up_serialout
-end
-
 define px4_calltrace_dma
     px4_breaktrace stm32_dmastart
     px4_breaktrace stm32_dmasetup
@@ -77,16 +70,27 @@ define px4_calltrace_dma
     px4_breaktrace stm32_dmainterrupt
 end
 
+define px4_calltrace_semaphore
+    break nxsem_wait if sem == $arg0
+    px4_commands_backtrace
+    break nxsem_trywait if sem == $arg0
+    px4_commands_backtrace
+    break nxsem_tickwait if sem == $arg0
+    px4_commands_backtrace
+    break nxsem_post if sem == $arg0
+    px4_commands_backtrace
+end
+
 
 define px4_calltrace_semaphore_boosts
     # Log every time a semaphore gets boosted
     px4_rbreak sem_holder.c:nxsem_boostholderprio:nxsched_set_priority\(htcb, *rtcb->sched_priority\);
     commands
         if $px4_valid(sem) == 1
-            printf "L380 %10uus> %p: %25.25s %3d _/ %3d %.25s\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), sem, htcb->name, htcb->sched_priority, rtcb->sched_priority, rtcb->name
+            printf "L380 %10uus> %p: %25.25s %3d _/ %3d %.25s\n", $px4_uptime_us(), sem, htcb->name, htcb->sched_priority, rtcb->sched_priority, rtcb->name
         end
         if $px4_valid(sem) == 0
-            printf "L380 %10uus> <opti-out>: %25.25s %3d _/ %3d %.25s\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), htcb->name, htcb->sched_priority, rtcb->sched_priority, rtcb->name
+            printf "L380 %10uus> <opti-out>: %25.25s %3d _/ %3d %.25s\n", $px4_uptime_us(), htcb->name, htcb->sched_priority, rtcb->sched_priority, rtcb->name
         end
         px4_backtrace
         continue
@@ -96,10 +100,10 @@ define px4_calltrace_semaphore_boosts
     px4_rbreak sem_holder.c:nxsem_restoreholderprio:nxsched_reprioritize\(htcb, *htcb->base_priority\);
     commands
         if $px4_valid(sem) == 1
-            printf "L550 %10uus> %p: %25.25s %3d \\_ %3d\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), sem, htcb->name, htcb->sched_priority, htcb->base_priority
+            printf "L550 %10uus> %p: %25.25s %3d \\_ %3d\n", $px4_uptime_us(), sem, htcb->name, htcb->sched_priority, htcb->base_priority
         end
         if $px4_valid(sem) == 0
-            printf "L550 %10uus> <opti-out>: %25.25s %3d \\_ %3d\n", (hrt_absolute_time::base_time + *(uint16_t*)0x40010424), htcb->name, htcb->sched_priority, htcb->base_priority
+            printf "L550 %10uus> <opti-out>: %25.25s %3d \\_ %3d\n", $px4_uptime_us(), htcb->name, htcb->sched_priority, htcb->base_priority
         end
         px4_backtrace
         continue

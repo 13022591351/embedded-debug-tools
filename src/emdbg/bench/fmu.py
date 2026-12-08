@@ -6,41 +6,47 @@
 """
 
 from __future__ import annotations
+import logging
 import time
 from functools import cached_property
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 import emdbg
 
+LOGGER = logging.getLogger("bench:fmu")
+
 
 class Fmu:
     """
     FMU test bench with optional nsh, power, and logic analyzer attachments.
     """
+    @staticmethod
     def _DBGMCU_CONFIG(target):
+        target_str = str(target).lower()
         # Vector catch all exceptions, but not reset
         common = ["px4_enable_vector_catch"]
         # Halt all timers and peripherals while debugging
-        if "fmu-v5x" in target:
+        if "fmu-v5x" in target_str:
             return ["set *0xE0042008 = 0xffffffff",
                     "set *0xE004200C = 0xffffffff"] + common
-        if "fmu-v6x" in target or "fmu-v6s" in target:
-            return ["set *0xE00E1034 = 0xffffffff",
-                    "set *0xE00E103C = 0xffffffff",
-                    "set *0xE00E104C = 0xffffffff",
-                    "set *0xE00E1054 = 0xffffffff"] + common
+        if any(tag in target_str for tag in ("fmu-v6x", "fmu-v6s", "fmu-v6c")):
+            return ["set *0x5C001034 = 0xffffffff",
+                    "set *0x5C00103C = 0xffffffff",
+                    "set *0x5C001044 = 0xffffffff",
+                    "set *0x5C00104C = 0xffffffff",
+                    "set *0x5C001054 = 0xffffffff"] + common
         return []
 
     def __init__(self, target: str, elf: Path,
                  gdb: "emdbg.debug.remote.gdb.Interface",
-                 nsh: "emdbg.serial.protocol.Nsh" = None,
+                 nsh: "emdbg.serial.protocol.CommandPrompt" = None,
                  power: "emdbg.power.base.Base" = None,
                  io: "emdbg.io.digilent.Digilent" = None):
         self.elf: Path = elf
         """The ELF file under debug"""
         self.gdb: "emdbg.debug.remote.gdb.Interface" = gdb
         """The remote GDB access interface object"""
-        self.nsh: "emdbg.serial.protocol.Nsh" = nsh
+        self.nsh: "emdbg.serial.protocol.CommandPrompt" = nsh
         """The NSH protocol controller"""
         self.power: "emdbg.power.base.Base" = power
         """The power relay controlling the FMU"""
@@ -143,15 +149,16 @@ class Fmu:
                 func(seconds)
 
 
-def _px4_config(px4_directory: Path, target: Path, commands: list[str] = None,
+def _px4_config(px4_directory: Path, target: Path | str, commands: list[str] = None,
                 ui: str = None, speed: int = 16000, backend: str = None) -> tuple:
-    if "fmu-v5x" in target:
+    target_str = str(target)
+    if "fmu-v5x" in target_str:
         device = "STM32F765II"
         config = "fmu_v5x"
-    elif "fmu-v6x" in target:
+    elif "fmu-v6x" in target_str or "fmu-v6c" in target_str:
         device = "STM32H753II"
         config = "fmu_v6x"
-    elif "fmu-v6s" in target:
+    elif "fmu-v6s" in target_str:
         device = "STM32H743II"
         config = "fmu_v6x"
     else:
@@ -160,16 +167,21 @@ def _px4_config(px4_directory: Path, target: Path, commands: list[str] = None,
     px4_dir = Path(px4_directory).absolute().resolve()
     data_dir = Path(__file__).parent.resolve() / "data"
 
+    if backend in ("openocd", None):
+        backend = "stlink"
     if backend in ["stlink", "orbtrace"]:
         config += f"_{backend}.cfg"
         backend_obj = emdbg.debug.OpenOcdBackend(config=[data_dir / config])
+    elif backend in ["daplink", "cmsis-dap"]:
+        profile = emdbg.debug.presets.resolve_mcu_profile(board=target_str)
+        backend_obj = emdbg.debug.presets.build_probe_backend("daplink", mcu_profile=profile)
     elif backend == "jlink":
-        rtos_so = px4_dir / f"platforms/nuttx/NuttX/nuttx/tools/jlink-nuttx.so"
+        rtos_so = px4_dir / "platforms/nuttx/NuttX/nuttx/tools/jlink-nuttx.so"
         if not rtos_so.exists(): rtos_so = None
-        backend_obj = emdbg.debug.JLinkBackend(device, speed, rtos_so)
+        backend_obj = emdbg.debug.JLinkBackend(device, speed, rtos=rtos_so)
     elif isinstance(backend, Path):
         backend_obj = emdbg.debug.CrashProbeBackend(backend)
-    elif ":" in backend:
+    elif isinstance(backend, str) and ":" in backend:
         backend_obj = emdbg.debug.ProbeBackend(backend)
     else:
         raise ValueError(f"Unknown backend '{backend}'!")
@@ -178,18 +190,18 @@ def _px4_config(px4_directory: Path, target: Path, commands: list[str] = None,
     if Path(target).suffix == ".elf":
         elf = Path(target)
     else:
-        if (elf := next((px4_dir / "build" / target).glob("*.elf"), None)) is None:
-            raise ValueError(f"Cannot find ELF file in build folder '{px4_dir}/build/{target}'!")
-        if "_default" in target: # try to find the bootloader elf too
-            boot_elf = next((px4_dir / "build" / target.replace("_default", "_bootloader")).glob("*.elf"), None)
+        if (elf := next((px4_dir / "build" / target_str).glob("*.elf"), None)) is None:
+            raise ValueError(f"Cannot find ELF file in build folder '{px4_dir}/build/{target_str}'!")
+        if "_default" in target_str: # try to find the bootloader elf too
+            boot_elf = next((px4_dir / "build" / target_str.replace("_default", "_bootloader")).glob("*.elf"), None)
 
     cmds = [f"dir {px4_dir}",
             f"source {data_dir}/fmu.gdb",
-            f"python px4._TARGET='{target.lower()}'"]
+            f"python px4._TARGET='{target_str.lower()}'"]
     if boot_elf is not None:
         cmds += [f"add-symbol-file {boot_elf}"]
     if ui is not None and backend_obj.name != "crashdebug":
-        cmds += Fmu._DBGMCU_CONFIG(target)
+        cmds += Fmu._DBGMCU_CONFIG(target_str)
     cmds += (commands or [])
 
     return backend_obj, elf, cmds
@@ -233,31 +245,31 @@ def debug(px4_directory: Path, target: str, serial: str = None,
     :return: A configured test bench with the latest firmware.
     """
     backend, elf, cmds = _px4_config(px4_directory, target, commands, ui,
-                                     backend=backend or "openocd")
+                                     backend=backend or "stlink")
 
     with (nullcontext() if power is None else power) as pwr:
         try:
             if ui is not None:
                 # Manual mode that only connects the debugger (blocking)
-                if power: pwr.on()
+                if pwr is not None: pwr.on()
                 yield emdbg.debug.gdb.call(backend, elf, commands=cmds, ui=ui)
             else:
                 # Turn off, then connect the serial
-                if power: pwr.off()
+                if pwr is not None: pwr.off()
                 serial = emdbg.serial.nsh(serial) if serial is not None else nullcontext()
                 scope = emdbg.io.analog_discovery(digilent) if digilent is not None else nullcontext()
                 with serial as nsh, scope as io:
                     # Then power on and connect GDB to get the full boot log
-                    if power: pwr.on()
+                    if pwr is not None: pwr.on()
                     gdb_call = emdbg.debug.gdb.call_rpyc if with_rpyc else emdbg.debug.gdb.call_mi
                     debugger = gdb_call(backend, elf, commands=cmds)
                     with debugger as gdb:
-                        bench = _FmuClass(target, elf, gdb, nsh, pwr, io)
+                        bench = _FmuClass(str(target), elf, gdb, nsh, pwr, io)
                         if upload: bench.upload()
                         yield bench
                         bench._deinit()
         finally:
-            if not keep_power_on:
+            if not keep_power_on and pwr is not None:
                 pwr.off(delay=0)
 
 
@@ -281,14 +293,16 @@ def shell(serial: str = None, power = None, keep_power_on: bool = True) -> Fmu:
     with power as pwr:
         try:
             # Turn off, then connect the serial
-            pwr.off()
+            if pwr is not None:
+                pwr.off()
             serial = emdbg.serial.nsh(serial) if serial is not None else nullcontext()
             with serial as nsh:
                 # Then power on and connect GDB to get the full boot log
-                pwr.on()
+                if pwr is not None:
+                    pwr.on()
                 yield nsh
         finally:
-            if not keep_power_on:
+            if not keep_power_on and pwr is not None:
                 pwr.off(delay=0)
 
 # -----------------------------------------------------------------------------
@@ -340,6 +354,7 @@ def _arguments(description, modifier=None):
         help="Verbosity level.")
     parser.add_argument(
         "-ex",
+        "--ex",
         dest="commands",
         action="append",
         help="Extra GDB commands.")

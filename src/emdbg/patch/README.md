@@ -6,7 +6,7 @@ Note that the patch application can be reverted without git support.
 
 
 ```py
-patchset = emdbg.patch.nuttx_tracing_itm("path/to/PX4-Autopilot")
+patchset = emdbg.patch.nuttx_tracing_itm_v11("path/to/PX4-Autopilot")
 # apply the patch
 patchset.do()
 # remove the patch
@@ -21,12 +21,12 @@ A minimal CLI provides access to integrate the functionality into shell scripts.
 To apply a patch set:
 
 ```sh
-python3 -m emdbg.patch --px4-dir path/to/PX4-Autopilot nuttx_tracing_itm --apply
+python3 -m emdbg.patch --px4-dir path/to/PX4-Autopilot nuttx_tracing_itm_v11 --apply
 ```
 
 To remove a patch set:
 
 ```sh
-python3 -m emdbg.patch --px4-dir path/to/PX4-Autopilot nuttx_tracing_itm --restore
+python3 -m emdbg.patch --px4-dir path/to/PX4-Autopilot nuttx_tracing_itm_v11 --restore
 ```
 
