@@ -40,6 +40,12 @@ Output log output over ITM port 1 at 4MHz
 python3 -m emdbg.debug.jlink -device STM32F765II itm --channel 1 --baudrate 4000000
 ```
 
+You can override the `JLinkGDBServerCLExe` binary path via `PX4_JLINK_GDB_SERVER`:
+
+```sh
+export PX4_JLINK_GDB_SERVER=/path/to/JLinkGDBServerCLExe
+```
+
 ## Installation
 
 You need to have the [J-Link drivers][drivers] installed for this module to work:

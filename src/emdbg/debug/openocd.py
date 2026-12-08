@@ -9,7 +9,9 @@
 from __future__ import annotations
 import os
 import time
+import shutil
 import signal
+import socket
 import logging
 import tempfile
 import platform
@@ -21,97 +23,260 @@ from .backend import ProbeBackend
 
 LOGGER = logging.getLogger("debug:openocd")
 
+
+def resolve_openocd_toolchain() -> tuple[str, Path | None]:
+    """
+    Resolves the OpenOCD binary and scripts directory from:
+    1. PX4_OPENOCD / OPENOCD_SCRIPTS environment variables
+    2. Sibling EmbeddedToolChain/openocd-*/ installation
+    3. System PATH
+    """
+    env_bin = os.environ.get("PX4_OPENOCD")
+    env_scripts = os.environ.get("OPENOCD_SCRIPTS")
+    scripts_dir = Path(env_scripts) if env_scripts and Path(env_scripts).is_dir() else None
+
+    if env_bin:
+        return env_bin, scripts_dir
+
+    # Check EmbeddedToolChain directory if set or sibling to repo root
+    candidates: list[Path] = []
+    if tc_env := os.environ.get("EmbeddedToolChain_DIR"):
+        candidates.append(Path(tc_env))
+    # src/emdbg/debug/openocd.py -> repo root is parents[3], parent toolchain dir is parents[4]
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates.append(repo_root.parent)
+
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        for ocd_dir in sorted(base.glob("openocd-*"), reverse=True):
+            bin_path = ocd_dir / "bin" / "openocd"
+            if bin_path.is_file() and os.access(bin_path, os.X_OK):
+                if scripts_dir is None:
+                    for rel in ("openocd/scripts", "share/openocd/scripts", "scripts"):
+                        s_dir = ocd_dir / rel
+                        if s_dir.is_dir():
+                            scripts_dir = s_dir
+                            break
+                return str(bin_path), scripts_dir
+
+    return shutil.which("openocd") or "openocd", scripts_dir
+
+
+def _is_tcp_port_open(host: str, port: int, timeout: float = 0.1) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _tcl_escape(value: str | Path) -> str:
+    """Escapes a string for safe inclusion inside OpenOCD Tcl double quotes."""
+    s = str(value)
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+
+
 # -----------------------------------------------------------------------------
 class OpenOcdBackend(ProbeBackend):
     """
     OpenOCD specific debug backend implementation. Starts `openocd` in
-    its own subprocess and connects GDB to port `3333` of the localhost.
+    its own subprocess and connects GDB to `gdb_port` (default `3333`) of localhost.
 
     See `call()` for additional information.
     """
     def __init__(self, commands: list[str] = None, config: list[Path] = None,
-                 search: list[Path] = None, serial: str = None):
+                 search: list[Path] = None, serial: str = None,
+                 pre_commands: list[str] = None, gdb_port: int = 3333,
+                 tcl_port: int = 6666, telnet_port: int = 4444,
+                 startup_timeout: float = 6.0):
         """
-        :param commands: list of commands to execute on launch.
+        :param commands: list of commands to execute after `init` on launch.
         :param config: list of configuration files to execute on launch.
         :param search: list of directories to search configuration files in.
         :param serial: serial number of debug probe.
+        :param pre_commands: list of Tcl commands to execute BEFORE `-f` config files.
+        :param gdb_port: TCP port for GDB server (default 3333).
+        :param tcl_port: TCP port for OpenOCD Tcl server (default 6666).
+        :param telnet_port: TCP port for OpenOCD Telnet server (default 4444).
+        :param startup_timeout: max seconds to wait for GDB port to become ready.
         """
-        super().__init__(":3333")
+        super().__init__(f"127.0.0.1:{gdb_port}")
         self.commands = utils.listify(commands)
+        self.pre_commands = utils.listify(pre_commands)
         self.config = utils.listify(config)
         self.search = utils.listify(search)
         self.serial = serial
-        self.process = None
+        self.gdb_port = gdb_port
+        self.tcl_port = tcl_port
+        self.telnet_port = telnet_port
+        self.startup_timeout = startup_timeout
+        self.process: subprocess.Popen | None = None
+        self._log_file: Path | None = None
         self.name = "openocd"
 
+    def read_log(self) -> str:
+        if self._log_file and self._log_file.is_file():
+            return self._log_file.read_text(errors="replace")
+        return ""
+
     def start(self):
-        self.process = call(self.commands, self.config, self.search,
-                            blocking=False, log_output=False, serial=self.serial)
-        LOGGER.info(f"Starting {self.process.pid}...")
+        if _is_tcp_port_open("127.0.0.1", self.gdb_port, timeout=0.05):
+            raise RuntimeError(
+                f"TCP port 127.0.0.1:{self.gdb_port} is already in use by another process. "
+                f"Stop the conflicting GDB server or choose a free gdb_port."
+            )
+
+        fd, log_path = tempfile.mkstemp(prefix="emdbg_openocd_", suffix=".log")
+        os.close(fd)
+        self._log_file = Path(log_path)
+
+        pre_init = [
+            "bindto 127.0.0.1",
+            f"gdb port {self.gdb_port}",
+            f"tcl port {self.tcl_port}",
+            f"telnet port {self.telnet_port}",
+        ]
+        self.process = call(
+            commands=self.commands,
+            config=self.config,
+            search=self.search,
+            blocking=False,
+            log_output=self._log_file,
+            serial=self.serial,
+            pre_commands=self.pre_commands,
+            pre_init_commands=pre_init,
+        )
+        LOGGER.info(f"Starting OpenOCD (pid={self.process.pid}, gdb_port={self.gdb_port})...")
+
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            rc = self.process.poll()
+            if rc is not None:
+                log_text = self.read_log().strip()
+                self._cleanup_log()
+                self.process = None
+                hint = ""
+                if "cannot read IDR" in log_text or "all ones" in log_text:
+                    hint = (
+                        "\nHint: Debug probe USB initialized OK, but target MCU SWD Debug Port did not respond. "
+                        "Check physical SWD wiring: (1) SWDIO/SWCLK not swapped, (2) GND and 3.3V VTref connected, "
+                        "(3) SWD connector firmly seated and target MCU powered."
+                    )
+                raise RuntimeError(
+                    f"OpenOCD exited early with code {rc}.\n"
+                    f"OpenOCD log:\n{log_text or '(empty)'}{hint}"
+                )
+            if _is_tcp_port_open("127.0.0.1", self.gdb_port):
+                return
+            time.sleep(0.05)
+
+        # Deadline expired without GDB port opening -> capture log, kill hung process, and fail clearly
+        log_text = self.read_log().strip()
+        self.stop()
+        raise RuntimeError(
+            f"OpenOCD timed out after {self.startup_timeout:.1f}s waiting for GDB port {self.gdb_port}.\n"
+            f"OpenOCD log:\n{log_text or '(empty)'}"
+        )
+
+    def _cleanup_log(self):
+        if self._log_file is not None:
+            try:
+                self._log_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._log_file = None
 
     def stop(self):
         if self.process is not None:
-            LOGGER.info(f"Stopping {self.process.pid}.")
-            os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
-            os.waitpid(os.getpgid(self.process.pid), 0)
-            self.process = None
+            pid = self.process.pid
+            LOGGER.info(f"Stopping OpenOCD ({pid}).")
+            try:
+                if self.process.poll() is None:
+                    pgid = os.getpgid(pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                    self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                    self.process.wait(timeout=1)
+                except OSError:
+                    pass
+            except (ProcessLookupError, ChildProcessError, OSError):
+                pass
+            finally:
+                self.process = None
+        self._cleanup_log()
 
 
 def call(commands: list[str] = None, config: list[Path] = None,
          search: list[Path] = None, log_output: Path | bool = None,
-         flags: str = None, blocking: bool = True, serial: str = None) -> "int | subprocess.Popen":
+         flags: str = None, blocking: bool = True, serial: str = None,
+         pre_commands: list[str] = None,
+         pre_init_commands: list[str] = None) -> "int | subprocess.Popen":
     """
     Starts `openocd` and connects to the microcontroller without resetting the
-    device. You can overwrite the default binary by exporting an alternative in
-    your environment:
-
-    ```sh
-    export PX4_OPENOCD=path/to/openocd
-    ```
-
-    :param commands: list of commands to execute on launch.
-    :param config: list of configuration files to execute on launch.
-    :param search: list of directories to search configuration files in.
-    :param log_output: Redirect OpenOCD stdout output to a file, or disable
-                       entirely via `False`.
-    :param flags: Additional flags
-    :param blocking: Run in current process as a blocking call.
-                     Set to `False` to run in a new subprocess.
-    :param serial: serial number of debug probe.
-
-    :return: The process return code if `blocking` or the Popen object.
+    device. Uses direct `argv` execution (`shell=False`) to prevent shell injection
+    and handle paths/quotes cleanly.
     """
-    if log_output == False: log_output = "/dev/null"
-    cmds = [f"log_output {log_output}"] if log_output is not None else []
-    cmds += [f"adapter serial {serial}"] if serial is not None else []
-    cmds += ["init"] + utils.listify(commands)
+    import shlex
+
+    if log_output is False:
+        log_output = "/dev/null"
+
+    binary, scripts_dir = resolve_openocd_toolchain()
+    search_dirs = list(utils.listify(search))
+    if scripts_dir and scripts_dir not in search_dirs:
+        search_dirs.insert(0, scripts_dir)
+
+    # All config-stage port/serial bindings run BEFORE `-f` files so user configs
+    # that invoke `init` internally still honor port, bindto, and serial settings.
+    early_cmds: list[str] = []
+    if log_output is not None:
+        early_cmds.append(f'log_output "{_tcl_escape(log_output)}"')
+    early_cmds.extend(utils.listify(pre_init_commands))
+    if serial is not None:
+        early_cmds.append(f'adapter serial "{_tcl_escape(serial)}"')
+    early_cmds.extend(utils.listify(pre_commands))
+
+    post_cmds = ["init"] + list(utils.listify(commands))
     config = utils.listify(config)
-    search = utils.listify(search)
 
+    argv: list[str] = [binary]
+    if flags:
+        argv.extend(shlex.split(flags))
+    for s in search_dirs:
+        argv.extend(["-s", str(s)])
+    for c in early_cmds:
+        argv.extend(["-c", str(c)])
+    for f in config:
+        argv.extend(["-f", str(f)])
+    for c in post_cmds:
+        argv.extend(["-c", str(c)])
 
-    # Provide additional search paths via the OPENOCD_SCRIPTS environment variable
-    # See http://openocd.org/doc/html/Running.html
-    # os.environ.get("OPENOCD_SCRIPTS", "")
+    LOGGER.debug(shlex.join(argv))
 
-    binary = os.environ.get("PX4_OPENOCD", "openocd")
+    env = os.environ.copy()
+    if scripts_dir and "OPENOCD_SCRIPTS" not in env:
+        env["OPENOCD_SCRIPTS"] = str(scripts_dir)
 
-    command_openocd = "{} {} {} {} {}".format(
-        binary, flags or "",
-        " ".join(map('-s "{}"'.format, search)),
-        " ".join(map('-f "{}"'.format, config)),
-        " ".join(map('-c "{}"'.format, cmds))
-    )
-    LOGGER.debug(command_openocd)
-
-    kwargs = {"cwd": os.getcwd(), "shell": True}
+    kwargs: dict = {"cwd": os.getcwd(), "env": env}
     if blocking:
-        return subprocess.call(command_openocd, **kwargs)
+        return subprocess.call(argv, **kwargs)
 
-    # We have to start openocd in its own session ID, so that Ctrl-C in GDB
-    # does not kill OpenOCD.
+    # Start OpenOCD in its own session ID, and isolate stdio so it never
+    # pollutes an MCP server's stdout stream.
     kwargs["start_new_session"] = True
-    return subprocess.Popen(command_openocd, **kwargs)
+    kwargs["stdin"] = subprocess.DEVNULL
+    kwargs["stdout"] = subprocess.DEVNULL
+    kwargs["stderr"] = subprocess.DEVNULL
+    return subprocess.Popen(argv, **kwargs)
 
 
 # -----------------------------------------------------------------------------
@@ -132,7 +297,7 @@ def itm(backend, fcpu: int, baudrate: int = None) -> int:
     with tempfile.NamedTemporaryFile() as tmpfile:
         backend.commands += [
             "tpiu create itm.tpiu -dap [dap names] -ap-num 0 -protocol uart",
-           f"itm.tpiu configure -traceclk {fcpu} -pin-freq {baudrate or 2000000} -output {tmpfile}",
+           f"itm.tpiu configure -traceclk {fcpu} -pin-freq {baudrate or 2000000} -output {_tcl_escape(tmpfile.name)}",
             "itm.tpiu enable",
             "tpiu init",
             "itm port 0 on",
@@ -142,8 +307,7 @@ def itm(backend, fcpu: int, baudrate: int = None) -> int:
             # Start a blocking call to monitor the log file
             # TODO: yield out new log lines in the future
             try:
-                subprocess.call("tail -f {}".format(tmpfile.name),
-                                cwd=os.getcwd(), shell=True)
+                subprocess.call(["tail", "-f", tmpfile.name], cwd=os.getcwd())
             except KeyboardInterrupt:
                 pass
     return 0
@@ -190,7 +354,7 @@ def program(source: Path, commands: list[str] = None, config: list[Path] = None,
     :return: the process return code of openocd
     """
     commands = utils.listify(commands) + \
-        [f"program {Path(source).absolute()} verify reset exit"]
+        [f"program {_tcl_escape(Path(source).absolute())} verify reset exit"]
     return call(commands=commands, config=config, search=search, serial=serial)
 
     # Unfortunately, some older OpenOCD versions seems to erase Flash sector 0

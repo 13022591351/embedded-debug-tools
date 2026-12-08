@@ -21,81 +21,144 @@ from . import gdb
 LOGGER = logging.getLogger("debug:jlink")
 
 
+def resolve_jlink_gdb_server() -> str:
+    if env_bin := os.environ.get("PX4_JLINK_GDB_SERVER"):
+        return env_bin
+    import shutil
+    # Prefer CLI headless server on Linux/macOS so it works without an X11 display
+    for candidate in ("JLinkGDBServerCLExe", "JLinkGDBServer"):
+        if found := shutil.which(candidate):
+            return found
+    return "JLinkGDBServer"
+
+
 # -----------------------------------------------------------------------------
 class JLinkBackend(ProbeBackend):
     """
     J-Link specific debug backend implementation. Starts the `JLinkGDBServer` in
-    its own subprocess and connects GDB to port `2331` of the localhost.
+    its own subprocess and connects GDB to `port` (default `2331`) of localhost.
 
     See `call()` for additional information.
     """
-    def __init__(self, device: str, speed: int, serial: str = None, rtos: Path = None):
+    def __init__(self, device: str, speed: int = 12000, serial: str = None,
+                 rtos: Path = None, port: int = 2331, startup_timeout: float = 6.0):
         """
         :param device: part name of the microcontroller to debug.
         :param speed: SWD connection baudrate in kHz.
         :param serial: Serial number of J-Link for selection.
         :param rtos: Path to RTOS plugin for thread-aware debugging.
+        :param port: GDB TCP port (default 2331).
+        :param startup_timeout: max seconds to wait for GDB port to become ready.
         """
-        super().__init__(":2331")
+        super().__init__(f"127.0.0.1:{port}")
         self.device = device
         self.speed = speed
         self.serial = serial
         self.rtos = rtos
-        self.process = None
+        self.port = port
+        self.startup_timeout = startup_timeout
+        self.process: subprocess.Popen | None = None
         self.name = "jlink"
 
+    @staticmethod
+    def _is_port_open(port: int) -> bool:
+        import socket
+        for host in ("127.0.0.1", "::1"):
+            try:
+                with socket.create_connection((host, port), timeout=0.1):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def start(self):
+        if self._is_port_open(self.port):
+            raise RuntimeError(f"TCP port {self.port} is already in use before starting JLinkGDBServer.")
+
         self.process = call(self.device, self.speed, self.serial, self.rtos,
-                            blocking=False, silent=True)
-        LOGGER.info(f"Starting {self.process.pid}...")
+                            blocking=False, silent=True, port=self.port)
+        LOGGER.info(f"Starting JLinkGDBServer (pid={self.process.pid}, port={self.port})...")
+
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            rc = self.process.poll()
+            if rc is not None:
+                self.process = None
+                raise RuntimeError(f"JLinkGDBServer exited early with code {rc} (check USB/SWD target connection).")
+            if self._is_port_open(self.port):
+                return
+            time.sleep(0.05)
+
+        self.stop()
+        raise RuntimeError(f"JLinkGDBServer timed out after {self.startup_timeout:.1f}s waiting for port {self.port}.")
 
     def stop(self):
         if self.process is not None:
-            LOGGER.info(f"Stopping {self.process.pid}.")
-            os.killpg(os.getpgid(self.process.pid), signal.SIGINT)
-            os.waitpid(os.getpgid(self.process.pid), 0)
-            self.process = None
+            pid = self.process.pid
+            LOGGER.info(f"Stopping JLinkGDBServer ({pid}).")
+            try:
+                if self.process.poll() is None:
+                    pgid = os.getpgid(pid)
+                    os.killpg(pgid, signal.SIGINT)
+                    self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGKILL)
+                        self.process.wait(timeout=1)
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+            except (ProcessLookupError, ChildProcessError, OSError):
+                pass
+            finally:
+                self.process = None
 
 
 # -----------------------------------------------------------------------------
 def call(device: str, speed: int, serial: str = None, rtos: Path = None,
-         blocking: bool = True, silent: bool = False) -> "int | subprocess.Popen":
+         blocking: bool = True, silent: bool = False, port: int = 2331) -> "int | subprocess.Popen":
     """
     Starts the `JLinkGDBServer` and connects to the microcontroller without
-    resetting the device and without GUI. You can overwrite the default binary
-    by exporting an alternative in your environment:
-
-    ```sh
-    export PX4_JLINK_GDB_SERVER=path/to/JLinkGDBServer
-    ```
-
-    :param device: part name of the microcontroller to debug.
-    :param speed: SWD connection baudrate in kHz.
-    :param serial: Serial number of J-Link for selection.
-    :param rtos: Path to RTOS plugin for thread-aware debugging.
-    :param blocking: Run in current process as a blocking call.
-                     Set to `False` to run in a new subprocess.
-    :param silent: Disable any reporting from `JLinkGDBServer`.
-
-    :return: The process return code if `blocking` or the Popen object.
+    resetting the device and without GUI, using shell-free `argv` execution.
     """
-    binary = os.environ.get("PX4_JLINK_GDB_SERVER", "JLinkGDBServer")
+    import shlex
 
-    command_jlink = f"{binary} -device {device} -speed {speed} -if swd -noreset -nogui"
-    if serial: command_jlink += f" -SelectEmuBySN {serial}"
-    if rtos: command_jlink += f" -rtos {Path(rtos).absolute()}"
-    if silent: command_jlink += " -silent"
+    binary = resolve_jlink_gdb_server()
+    argv: list[str] = [
+        binary,
+        "-device", str(device),
+        "-speed", str(speed),
+        "-port", str(port),
+        "-if", "swd",
+        "-noreset",
+        "-nogui",
+    ]
+    if serial:
+        argv.extend(["-SelectEmuBySN", str(serial)])
+    if rtos:
+        argv.extend(["-rtos", str(Path(rtos).absolute())])
+    if silent:
+        argv.append("-silent")
 
-    LOGGER.debug(command_jlink)
+    LOGGER.debug(shlex.join(argv))
 
-    kwargs = {"cwd": os.getcwd(), "shell": True}
+    kwargs: dict = {"cwd": os.getcwd()}
     if blocking:
-        return subprocess.call(command_jlink, **kwargs)
+        return subprocess.call(argv, **kwargs)
 
-    # Disconnect the JLink process from this process, so that any Ctrl-C usage
-    # in GDB does not get passed on to the JLink process.
+    # Disconnect the JLink process from this process, and isolate stdio so it
+    # never pollutes an MCP server's stdout stream.
     kwargs["start_new_session"] = True
-    return subprocess.Popen(command_jlink, **kwargs)
+    kwargs["stdin"] = subprocess.DEVNULL
+    kwargs["stdout"] = subprocess.DEVNULL
+    kwargs["stderr"] = subprocess.DEVNULL
+    return subprocess.Popen(argv, **kwargs)
 
 
 # -----------------------------------------------------------------------------
@@ -116,12 +179,15 @@ def itm(device: str, baudrate: int = None, port: int = None, serial: str = None)
     :return: the process return code
     """
     binary = os.environ.get("PX4_JLINK_SWO_VIEWER", "JLinkSWOViewer")
-    command_jlink = f"{binary} -device {device} -itmport {port or 0}"
-    if baudrate: command_jlink += f" -swofreq {baudrate}"
+    argv = [binary, "-device", str(device), "-itmport", str(port or 0)]
+    if baudrate:
+        argv += ["-swofreq", str(baudrate)]
+    if serial:
+        argv += ["-selectemubysn", str(serial)]
     try:
-        return subprocess.call(command_jlink, shell=True)
+        return subprocess.call(argv)
     except KeyboardInterrupt:
-        pass
+        return 130
 
 
 def rtt(backend: JLinkBackend, channel: int = 0) -> int:
@@ -168,11 +234,14 @@ def erase(device: str, speed: int, address_range: tuple[int, int] = None,
     with tempfile.NamedTemporaryFile() as fcmd:
         commands = f"Erase {address_range or ''}\nExit"
         Path(fcmd.name).write_text(commands)
-        jcmd = f"{binary} -device {device} -speed {speed} -ExitOnError 1 " \
-               f"-if swd -autoconnect 1 -nogui 1 -commandfile {fcmd.name}"
-        if serial: jcmd += f" -SelectEmuBySN {serial}"
-        LOGGER.debug(f"{jcmd}\n{commands}")
-        return subprocess.call(jcmd, shell=True)
+        argv = [
+            binary, "-device", str(device), "-speed", str(speed), "-ExitOnError", "1",
+            "-if", "swd", "-autoconnect", "1", "-nogui", "1", "-commandfile", fcmd.name,
+        ]
+        if serial:
+            argv += ["-SelectEmuBySN", str(serial)]
+        LOGGER.debug(f"{argv}\n{commands}")
+        return subprocess.call(argv)
 
 def program(source: Path, device: str, speed: int, serial: str = None, load_addr: int = None) -> int:
     """
@@ -197,13 +266,17 @@ def program(source: Path, device: str, speed: int, serial: str = None, load_addr
     with tempfile.NamedTemporaryFile() as fcmd:
         # LoadFile erases the correct amount of sectors, then writes the new
         # binary or hex file. We still need to reset afterwards.
-        commands = f"LoadFile {source} {load_addr or ''}\nReset\nExit"
+        q_src = f'"{source}"' if " " in str(source) else str(source)
+        commands = f"LoadFile {q_src} {load_addr or ''}\nReset\nExit"
         Path(fcmd.name).write_text(commands)
-        jcmd = f"{binary} -device {device} -speed {speed} -ExitOnError 1 " \
-               f"-if swd -autoconnect 1 -nogui 1 -commandfile {fcmd.name}"
-        if serial: jcmd += f" -SelectEmuBySN {serial}"
-        LOGGER.debug(f"{jcmd}\n{commands}")
-        return subprocess.call(jcmd, shell=True)
+        argv = [
+            binary, "-device", str(device), "-speed", str(speed), "-ExitOnError", "1",
+            "-if", "swd", "-autoconnect", "1", "-nogui", "1", "-commandfile", fcmd.name,
+        ]
+        if serial:
+            argv += ["-SelectEmuBySN", str(serial)]
+        LOGGER.debug(f"{argv}\n{commands}")
+        return subprocess.call(argv)
 
 def reset(device: str, speed: int, serial: str = None) -> int:
     """
@@ -224,11 +297,14 @@ def reset(device: str, speed: int, serial: str = None) -> int:
     with tempfile.NamedTemporaryFile() as fcmd:
         commands = "Reset\nExit"
         Path(fcmd.name).write_text(commands)
-        jcmd = f"{binary} -device {device} -speed {speed} -ExitOnError 1 " \
-               f"-if swd -autoconnect 1 -nogui 1 -commandfile {fcmd.name}"
-        if serial: jcmd += f" -SelectEmuBySN {serial}"
-        LOGGER.debug(f"{jcmd}\n{commands}")
-        return subprocess.call(jcmd, shell=True)
+        argv = [
+            binary, "-device", str(device), "-speed", str(speed), "-ExitOnError", "1",
+            "-if", "swd", "-autoconnect", "1", "-nogui", "1", "-commandfile", fcmd.name,
+        ]
+        if serial:
+            argv += ["-SelectEmuBySN", str(serial)]
+        LOGGER.debug(f"{argv}\n{commands}")
+        return subprocess.call(argv)
 
 
 # -----------------------------------------------------------------------------
@@ -242,7 +318,7 @@ def _add_subparser(subparser):
             "-speed",
             type=int,
             default=12000,
-            help="SWO baudrate in kHz.")
+            help="SWD baudrate in kHz.")
     parser.add_argument(
             "-serial",
             default=None,

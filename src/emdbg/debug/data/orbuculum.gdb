@@ -90,9 +90,19 @@ set $ETMBASE=0xE0041000
 
 
 define _setAddressesSTM32
-  # Locations in the memory map for interesting things on STM32
+  # Locations in the memory map for interesting things on STM32.
+  # Guard `*0x5C001000` behind Cortex-M7 (`CPUID` part `0xC27`) AND empty `0xE0042000`
+  # so STM32F4/F7 targets never bus-fault reading unmapped D3 `0x5C001000`!
   set $CPU = $CPU_STM32
-  if (*0x5C001000)
+  set $_is_h7 = 0
+  if (((*(unsigned int *)0xE000ED00 >> 4) & 0xFFF) == 0xC27)
+    if ((*(unsigned int *)0xE0042000 & 0xFFF) == 0)
+      if (*0x5C001000)
+        set $_is_h7 = 1
+      end
+    end
+  end
+  if ($_is_h7)
     # DBGMCU->IDCODE is valid on the STM32H7
     set $RCCGPIO = 0x580244E0
     set $GPIOBASE = 0x58020000
@@ -348,7 +358,7 @@ end
 define stopETM
   if (((*$TRCDEVARCH)&0xfff0ffff)  ==0x47704a13)
     set *($TRCPRGCTLR) &= ~(1<<0)
-    while ((*$TRCSTATR)&(1<<0)==0)
+    while (((*$TRCSTATR)&(1<<0))==0)
       echo Wait for idle\n
     end
   else
@@ -422,43 +432,43 @@ define describeETM
       echo \n
     end
 
-    if (((*$TRCIDR0)>>1)&3==3)
+    if ((((*$TRCIDR0)>>1)&3)==3)
       echo Tracing of Load and Store instructions as P0 elements is supported\n
     else
       echo Tracing of Load and Store instructions as P0 elements is not supported\n
     end
 
-    if (((*$TRCIDR0)>>3)&3==3)
+    if ((((*$TRCIDR0)>>3)&3)==3)
       echo Data tracing is supported\n
     else
       echo Data tracing is not supported\n
     end
 
-    if (((*$TRCIDR0)>>5)&1==1)
+    if ((((*$TRCIDR0)>>5)&1)==1)
       echo Branch broadcast is supported\n
     else
       echo Branch broadcast is not supported\n
     end
 
-    if (((*$TRCIDR0)>>6)&1==1)
+    if ((((*$TRCIDR0)>>6)&1)==1)
       echo Conditional Tracing is supported\n
     else
       echo Conditional Tracing is not supported\n
     end
 
-    if (((*$TRCIDR0)>>7)&1==1)
+    if ((((*$TRCIDR0)>>7)&1)==1)
       echo Instruction Cycle Counting is supported\n
     else
       echo Instruction Cycle Counting is not supported\n
     end
 
-    if (((*$TRCIDR0)>>9)&1==1)
+    if ((((*$TRCIDR0)>>9)&1)==1)
       echo Return Stacking is supported\n
     else
       echo Return Stacking is not supported\n
     end
 
-    if (((*($TRCIDR0+12))>>26)&3==3)
+    if ((((*($TRCIDR0+12))>>26)&3)==3)
       echo Stall is supported\n
     else
       echo Stalling is not supported\n
@@ -974,8 +984,8 @@ define enableSTM32TRACE
 
   _setAddressesSTM32
 
-  # Enable Trace TRCENA (DCB DEMCR) needed for clocks
-  set *($CDBBASE+0xC)=(1<<24)
+  # Enable Trace TRCENA (DCB DEMCR) needed for clocks without wiping VC_* bits
+  set *($CDBBASE+0xC) |= (1<<24)
 
   # Enable compensation cell
   set *0x40023844 |= (1<<14)

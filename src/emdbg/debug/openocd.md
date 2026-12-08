@@ -31,7 +31,7 @@ export PX4_OPENOCD=/path/to/other/openocd
 
 ## Installation
 
-OpenOCD works with all STLink debug probes.
+OpenOCD works with all ST-Link (V2, V2-1, V3) and CMSIS-DAP / DAPLink debug probes.
 
 
 ### Ubuntu
@@ -62,6 +62,9 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="3753", ENV{ID_MM_D
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="3754", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="666"
 # ST-LINK Serial
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", MODE="0666", GROUP="dialout"
+# ARM / DAPLink CMSIS-DAP
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0d28", ATTRS{idProduct}=="0204", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="666"
+SUBSYSTEM=="hidraw*", ATTRS{idVendor}=="0d28", ATTRS{idProduct}=="0204", MODE="0666", GROUP="plugdev"
 EOF
 sudo udevadm control --reload-rules
 sudo udevadm trigger

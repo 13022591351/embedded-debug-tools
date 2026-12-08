@@ -1,11 +1,20 @@
-# CrashDebug Post-Mortem Analysis
+# CrashDebug & Built-in Python RSP Post-Mortem Analysis
 
 [CrashDebug][] is a post-mortem debugging tool for Cortex-M microcontrollers.
+When the external `CrashDebug` binary is not installed, `emdbg.debug.crashdebug`
+automatically falls back to its built-in zero-dependency pure-Python GDB Remote
+Serial Protocol (RSP) server (`PythonCoredumpRspServer`, or pass `--python-rsp`
+to select it explicitly), overlaying `.elf` `PT_LOAD` Flash segments with
+dumped SRAM/SCB snapshots and supporting in-memory Cortex-M + FPU register
+switching for `px4_switch_task` / `px4_task_backtrace`.
+
 You can create core dumps from GDB using the `px4_coredump` command (see
 `emdbg.debug.gdb`).
 
 ```sh
 python3 -m emdbg.debug.gdb -py --elf path/to/firmware.elf crashdebug --dump coredump.txt
+# Force built-in pure-Python GDB RSP server (no CrashDebug binary required):
+python3 -m emdbg.debug.gdb -py --elf path/to/firmware.elf crashdebug --dump coredump.txt --python-rsp
 ```
 
 
@@ -85,10 +94,12 @@ this error as a write to address zero inside the `memset` function, which was
 passed a NULL pointer from inside `uORB::DeviceNode::write`.
 
 
-## Installation
+## Optional External CrashDebug Binary Installation
 
-You need to have the [platform-specific `CrashDebug` binary][binary] available
-in your path.
+Because `emdbg.debug.crashdebug` includes a built-in pure-Python Cortex-M GDB
+RSP server, installing the external [platform-specific `CrashDebug` binary][binary]
+is optional. If installed in `PATH` (or configured via `PX4_CRASHDEBUG_BINARY`),
+`CrashProbeBackend` will use it automatically unless `--python-rsp` is passed.
 
 ### Ubuntu
 

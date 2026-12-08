@@ -15,6 +15,13 @@ end
 define hookpost-load
     px4_reset
 end
+# Default no-op stub when GDB is launched without Python (`--python` omitted);
+# overwritten by `PX4_Switch_Task` when `remote/px4.py` is loaded.
+define px4_switch_task
+end
+define px4_backtrace
+    backtrace
+end
 define hook-quit
     px4_switch_task -1
 end
@@ -69,6 +76,25 @@ define px4_btfbreak
 end
 
 
+define px4_commands_backtrace
+    commands
+        px4_backtrace
+        continue
+    end
+end
+define px4_commands_backtrace10
+    commands
+        px4_backtrace
+        continue 10
+    end
+end
+define px4_commands_backtrace100
+    commands
+        px4_backtrace
+        continue 100
+    end
+end
+
 define px4_breaktrace
     break $arg0
     px4_commands_backtrace
@@ -121,8 +147,20 @@ define px4_configure_orbuculum
     ITMEna 1
 end
 
+# $arg0: SWO baudrate (Hz)
+# $arg1 (optional): SWO trace clock in Hz (rcc_pclk4 / traceclk, default 120000000)
+# $arg2 (optional): 1 to configure PB3 as AF0 (TRACESWO), 0 to leave PB3 mux untouched (default 1)
 define px4_enable_swo_stm32h7
     _setAddressesSTM32
+
+    set $_swo_traceclk = 120000000
+    if ($argc >= 2)
+        set $_swo_traceclk = $arg1
+    end
+    set $_swo_cfg_pb3 = 1
+    if ($argc >= 3)
+        set $_swo_cfg_pb3 = $arg2
+    end
 
     # DBGMCU_CR D3DBGCKEN D1DBGCKEN TRACECLKEN
     set *0x5C001004 = 0x00700007
@@ -134,13 +172,14 @@ define px4_enable_swo_stm32h7
 
     # Unlock SWO_LAR
     set *($SWOBASE+0xFB0) = 0xC5ACCE55
-    # SWO current output divisor register
-    # SWO_CODR = (rcc_pclk4 / SWO) - 1
-    set *($SWOBASE+0x010) = ((480000000/4 / $arg0) - 1)
-    # SWO selected pin protocol register SWO_SPPR
+    # SWO current output divisor register: SWO_CODR = (traceclk / SWO) - 1
+    set *($SWOBASE+0x010) = (($_swo_traceclk / $arg0) - 1)
+    # SWO selected pin protocol register SWO_SPPR (2 = UART/NRZ)
     set *($SWOBASE+0x0F0) = 0x00000002
 
-    enableSTM32Pin 1 3 3
+    if ($_swo_cfg_pb3 != 0)
+        enableSTM32Pin 1 3 3
+    end
 end
 
 define px4_enable_trace_stm32h7
