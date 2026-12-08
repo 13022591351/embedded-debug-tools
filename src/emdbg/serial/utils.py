@@ -13,16 +13,14 @@ class SerialException(Exception):
     pass
 
 
-def find_serial_port(identifier=None):
+def find_serial_port(identifier: str | None = None):
     """
-    Finds the serial port with the `identifier` serial number.
-    If not found, an exception is raised with all discovered serial ports in
-    the message, or a list of serial ports, if `identifier` is None.
+    Finds the serial port matching the `identifier` serial number, or returns
+    the first discovered serial port if `identifier` is `None` or empty.
+    If not found, raises `SerialException` listing all discovered serial ports.
 
-    :raises `SerialException`: if no serial port matches `identifier`.
-    :return:
-    - The serial port whose serial number matches the `identifier`, or
-    - A list of all serial ports if `identifier` is not `None`.
+    :raises `SerialException`: if no serial port matches `identifier` (or none exist).
+    :return: The matching (or first discovered) `ListPortInfo` serial port object.
     """
     serials = []
     for port in list_ports.comports():
@@ -36,13 +34,10 @@ def find_serial_port(identifier=None):
     if not serials:
         raise SerialException("Unable to find any serial ports!")
 
-    if identifier is not None:
-        msg = f"Unable to find '{identifier}' serial port!\n"
-        serials = "\n\t- ".join(f"{s}: serial={s.serial_number}" for s in serials)
-        msg += f"Available serial ports are:\n\t- {serials}\n"
-        raise SerialException(msg)
-
-    return serials
+    msg = f"Unable to find '{identifier}' serial port!\n"
+    port_list = "\n\t- ".join(f"{s}: serial={s.serial_number}" for s in serials)
+    msg += f"Available serial ports are:\n\t- {port_list}\n"
+    raise SerialException(msg)
 
 
 _ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
