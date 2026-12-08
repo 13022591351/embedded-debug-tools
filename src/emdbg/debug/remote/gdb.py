@@ -36,14 +36,21 @@ class Interface:
         will not continue automatically, so that this context can be used in
         nested calls.
         """
+        interrupted = self.interrupt_and_wait()
+        self.interrupt_nesting += 1
+        body_failed = False
         try:
-            interrupted = self.interrupt_and_wait()
-            self.interrupt_nesting += 1
             yield
+        except BaseException:
+            body_failed = True
+            raise
         finally:
-            self.interrupt_nesting -= 1
+            self.interrupt_nesting = max(0, self.interrupt_nesting - 1)
             if self.interrupt_nesting == 0 and interrupted:
-                self.continue_nowait()
+                resumed = self.continue_nowait()
+                if not resumed and getattr(self, "interrupted", False) and not body_failed:
+                    err_detail = getattr(self, "last_error", None) or "continue aborted"
+                    raise RuntimeError(f"Failed to resume target MCU after temporary halt: {err_detail}")
 
     def interrupt_and_wait(self) -> bool:
         """
