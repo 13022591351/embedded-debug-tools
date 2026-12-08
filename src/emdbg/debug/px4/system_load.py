@@ -24,27 +24,64 @@ class SystemLoad(Base):
         self._psl = None
         self.restart()
 
+    def _running_tcb_addr(self) -> int:
+        try:
+            rtr = utils.lookup_global_symbol(self._gdb, "g_readytorun")
+            if rtr is not None:
+                head = rtr.value()["head"]
+                return int(head)
+        except Exception:
+            pass
+        return 0
+
     def _load(self):
         sl = self._system_load.dereference()
-        tasks = {"hrt": self._device.uptime, "start": int(sl["start_time"]), "tasks": {}}
+        now_us = Device(self._gdb).uptime
+        running_tcb = self._running_tcb_addr()
+        tasks = {"hrt": now_us, "start": int(sl["start_time"]), "tasks": {}}
         for task in utils.gdb_iter(sl["tasks"]):
-            if not task["valid"]: continue
+            if not task["valid"]:
+                continue
             tcb = int(task["tcb"])
             total = int(task["total_runtime"])
+            # Include the currently executing task's un-flushed in-flight time slice
+            # (`now_us - curr_start_time`) so it isn't dumped into the NEXT interval!
+            if running_tcb and tcb == running_tcb:
+                try:
+                    curr_start = int(task["curr_start_time"])
+                    if 0 < curr_start < now_us and (now_us - curr_start) < 30_000_000:
+                        total += (now_us - curr_start)
+                except Exception:
+                    pass
             tasks["tasks"][tcb] = total
         return tasks
 
     def restart(self):
         """
-        Enables the cpuload monitor in PX4 and loads the first reference value.
+        Enables the cpuload monitor in PX4 (on live targets only) and loads the first reference value.
         """
-        if self._system_load is None: return
-        if self._monitor.dereference()["_value"] == 0:
-            self._gdb.execute("set cpuload_monitor_all_count = 1")
-            self._gdb.execute(f"set system_load.start_time = {self._device.uptime}")
-            for ii in range(1, self._system_load["tasks"].type.range()[1]):
-                self._gdb.execute(f"set system_load.tasks[{ii}].total_runtime = 0")
-                self._gdb.execute(f"set system_load.tasks[{ii}].curr_start_time = 0")
+        if self._system_load is None:
+            return
+        import sys
+        _px4_mod = sys.modules.get(__package__)
+        is_offline = bool(getattr(_px4_mod, "_IS_OFFLINE", False))
+        if not is_offline and self._monitor is not None:
+            try:
+                mon_deref = self._monitor.dereference()
+                mon_val = int(utils.gdb_getfield(mon_deref, "_value", mon_deref))
+                if mon_val == 0:
+                    now_us = Device(self._gdb).uptime
+                    self._gdb.execute("set cpuload_monitor_all_count = 1", to_string=True)
+                    self._gdb.execute(f"set system_load.start_time = {now_us}", to_string=True)
+                    tasks_arr = self._system_load.dereference()["tasks"]
+                    start_idx, stop_idx = tasks_arr.type.range()
+                    # Also reset slot 0 (`Idle_Task`) to the new `start_time` baseline!
+                    for ii in range(max(0, start_idx), stop_idx + 1):
+                        self._gdb.execute(f"set system_load.tasks[{ii}].total_runtime = 0", to_string=True)
+                        cur_st = now_us if ii == 0 else 0
+                        self._gdb.execute(f"set system_load.tasks[{ii}].curr_start_time = {cur_st}", to_string=True)
+            except Exception as exc:
+                LOGGER.debug(f"Skipping live cpuload monitor write: {exc}")
         self._psl = self._load()
 
 
@@ -66,12 +103,22 @@ class SystemLoad(Base):
             return (0, 0, {})
 
         sl = self._load()
+        # If target rebooted / reset (`hrt` went backwards or `start_time` changed), reset baseline!
+        if (
+            self._psl is None
+            or sl["hrt"] < self._psl["hrt"]
+            or sl["start"] != self._psl["start"]
+            or any(total < self._psl["tasks"].get(tcb, 0) for tcb, total in sl["tasks"].items())
+        ):
+            self.restart()
+            sl = self._load()
+
         # compute the delta running times
         sample = {}
         for tcb, total in sl["tasks"].items():
             ptotal = self._psl["tasks"].get(tcb, total)
-            sample[tcb] = (total, total - ptotal)
-        interval = self._device.uptime - self._psl["hrt"]
+            sample[tcb] = (total, max(0, total - ptotal))
+        interval = max(0, sl["hrt"] - self._psl["hrt"])
         # remember the new system load as previous load
         self._psl = sl
         return (sl["start"], interval, sample)

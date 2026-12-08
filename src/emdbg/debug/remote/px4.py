@@ -3,18 +3,26 @@
 
 import gdb, argparse, shlex, re, traceback, functools
 from collections import defaultdict
+from pathlib import Path
 from rich.console import Console
 # The import is relative only to the emdbg/debug folder, so that we do not pull
 # in any other dependencies
 import px4
 
-_CONSOLE = Console(force_terminal=True)
+_CONSOLE = Console(force_terminal=True, width=200)
 
 def report_exception(f):
     @functools.wraps(f)
     def inner(*args, **kwargs):
-        try: return f(*args, **kwargs)
-        except: print(traceback.format_exc())
+        try:
+            return f(*args, **kwargs)
+        except gdb.GdbError:
+            raise
+        except SystemExit:
+            # argparse `-h` / parse error inside GDB command
+            raise gdb.GdbError(f"Invalid arguments for {f.__qualname__}")
+        except Exception as exc:
+            raise gdb.GdbError(f"{type(exc).__name__}: {exc}")
     return inner
 
 
@@ -101,9 +109,14 @@ class PX4_Perf(gdb.Command):
             return True
         attr = args.sort
         def _sort_key(pc):
-            if attr == "pointer": value = int(pc._perf)
-            else: value = getattr(pc, attr)
-            return (-1 if value is None else value, pc.name)
+            if attr == "pointer":
+                return (0, int(pc._perf), pc.name)
+            if attr == "name":
+                return (0, pc.name, "")
+            value = getattr(pc, attr)
+            if value is None:
+                return (1, 0.0, pc.name)
+            return (0, -float(value), pc.name)
 
         table = px4.all_perf_counters_as_table(gdb, _perf_filter,
                         None if args.sort is None else _sort_key)
@@ -233,6 +246,8 @@ class PX4_Coredump(gdb.Command):
                                  help="Memory range in `start:size` format.")
         self.parser.add_argument("--flash", action="store_true", default=False,
                                  help="Also dump the non-volatile memory.")
+        self.parser.add_argument("--peripherals", action="store_true", default=False,
+                                 help="Also dump all SVD peripheral registers (WARNING: drains live UART/SPI/SDMMC FIFOs).")
         self.parser.add_argument("--file",
                                  help="Coredump filename, defaults to `coredump_{datetime}.txt`.")
 
@@ -242,7 +257,7 @@ class PX4_Coredump(gdb.Command):
         memories = None
         if args.memory:
             memories = [[int(h, 0) for h in m.split(":")] for m in args.memory]
-        px4.coredump(gdb, memories, args.flash, args.file)
+        px4.coredump(gdb, memories, args.flash, args.file, with_peripherals=args.peripherals)
 
 
 class PX4_Watch_Peripheral(gdb.Command):
@@ -274,15 +289,34 @@ class PX4_Watch_Peripheral(gdb.Command):
         self.last_report = {}
         self.all_report = {}
         self.watchpoints = {}
+        self.svd = None
         if filename is None:
-            filename = px4.device.Device(gdb)._SVD_FILE
+            try:
+                filename = px4.device.Device(gdb)._SVD_FILE
+            except Exception:
+                filename = None
         if filename is not None:
             self.svd = px4.PeripheralWatcher(gdb, filename)
         gdb.events.stop.connect(self.on_stop)
 
+    def _ensure_svd(self):
+        if self.svd is None:
+            fname = px4._SVD_FILE
+            if fname is None:
+                try:
+                    fname = px4.device.Device(gdb)._SVD_FILE
+                except Exception:
+                    fname = None
+            if fname is not None:
+                self.svd = px4.PeripheralWatcher(gdb, fname)
+        if self.svd is None:
+            raise gdb.GdbError("No CMSIS-SVD file loaded for this MCU.")
+        return self.svd
+
     @report_exception
     def invoke(self, argument, from_tty):
         args = self.parser.parse_args(shlex.split(argument))
+        self._ensure_svd()
         if args.add:
             for name in args.name:
                 report = self.svd.watch(name)
@@ -300,7 +334,7 @@ class PX4_Watch_Peripheral(gdb.Command):
                     print(command)
                     output = gdb.execute(command, to_string=True)
                     print(output)
-                    if match := re.match(r"Hardware watchpoint (\d+):", output):
+                    if match := re.search(r"watchpoint\s+(\d+):", output, re.IGNORECASE):
                         self.watchpoints[name] = int(match.group(1))
         elif args.remove:
             for name in args.name:
@@ -344,6 +378,8 @@ class PX4_Watch_Peripheral(gdb.Command):
 
     @report_exception
     def on_stop(self, event):
+        if self.svd is None:
+            return
         self.last_report = {}
         for reg in self.svd._watched:
             if report := self.svd.report(reg):
@@ -356,19 +392,171 @@ class PX4_Watch_Peripheral(gdb.Command):
 
 class PX4_Show_Peripheral(gdb.Command):
     """
-    Show the value and descriptions of one peripherals and optional register.
-    Note: This will read register with side-effects!
+    Show the value and descriptions of one peripheral and optional register.
+    Supports both STM32 SVD peripherals (case-insensitive & prefix-tolerant) AND
+    ARMv7-M core peripherals (`MPU`, `SCB`, `CACHE`, `TCM`, `NVIC`, `SYSTICK`, `FPU`, `DWT`).
+    Note: Reading data registers (e.g. `RDR`/`DR`) may have hardware read side-effects!
     """
     def __init__(self, filename):
         super().__init__("px4_pshow", gdb.COMMAND_USER)
         if filename is None:
-            filename = px4.device.Device(gdb)._SVD_FILE
+            try:
+                filename = px4.device.Device(gdb)._SVD_FILE
+            except Exception:
+                filename = None
         if filename is not None:
-            gdb.execute(f"arm loadfile st {filename}")
+            q_fn = str(filename).replace("\\", "\\\\").replace('"', '\\"')
+            gdb.execute(f'arm loadfile st "{q_fn}"')
 
     @report_exception
     def invoke(self, argument, from_tty):
-        gdb.execute(f"arm inspect /hab st {argument}")
+        tokens = shlex.split(argument)
+        if not tokens:
+            raise gdb.GdbError("Usage: px4_pshow <PERIPHERAL> [REGISTER]")
+        req_periph = tokens[0]
+        req_reg = tokens[1] if len(tokens) > 1 else None
+
+        # 1. ARMv7-M Core Peripherals (not present in ST's vendor SVD files!)
+        core_out = px4.core_peripheral_report(gdb, req_periph, req_reg)
+        if core_out is not None:
+            print(core_out)
+            return
+
+        # 2. Case-insensitive, alias-aware & prefix-tolerant SVD lookup
+        import arm_gdb.svd as _arm_svd
+        svd_dev = _arm_svd.devices.get("st")
+        if svd_dev is None:
+            fallback_svd = px4._SVD_FILE or px4.device.Device(gdb)._SVD_FILE
+            if fallback_svd is not None:
+                q_fn = str(fallback_svd).replace("\\", "\\\\").replace('"', '\\"')
+                gdb.execute(f'arm loadfile st "{q_fn}"')
+                svd_dev = _arm_svd.devices.get("st")
+        if svd_dev is None:
+            raise gdb.GdbError(
+                "No CMSIS-SVD file loaded for this MCU. Core peripherals (SCB, MPU, CACHE, TCM, "
+                "NVIC, SYSTICK, FPU, DWT) remain available, or pass `svd_file` explicitly."
+            )
+
+        matched_periph = px4.match_svd_peripheral(svd_dev, req_periph)
+        if matched_periph is None:
+            cands = px4.suggest_svd_peripherals(svd_dev, req_periph)
+            hint = f" Did you mean: {', '.join(cands)}?" if cands else ""
+            raise gdb.GdbError(
+                f"Unknown peripheral '{req_periph}'.{hint} "
+                "(Core peripherals also supported: SCB, MPU, CACHE, TCM, NVIC, SYSTICK, FPU, DWT)"
+            )
+
+        # Ensure inherited register widths are populated before `arm inspect` reads them
+        dev_bits = getattr(svd_dev, "size", None) or 32
+        per_bits = getattr(matched_periph, "size", None) or dev_bits
+        for r in (matched_periph.registers or []):
+            if getattr(r, "size", None) is None:
+                r.size = per_bits or 32
+
+        if req_reg:
+            matched_reg = px4.match_svd_register(matched_periph, req_reg)
+            if matched_reg is None:
+                avail = ", ".join(r.name for r in (matched_periph.registers or [])[:40])
+                raise gdb.GdbError(
+                    f"Unknown register '{req_reg}' in peripheral '{matched_periph.name}'. "
+                    f"Available registers: {avail}"
+                )
+            gdb.execute(f"arm inspect /hab st {matched_periph.name} {matched_reg.name}")
+        else:
+            gdb.execute(f"arm inspect /hab st {matched_periph.name}")
+
+
+class PX4_Cache_Mpu(gdb.Command):
+    """Inspect Cortex-M7 I/D-Cache, ITCM/DTCM, and ARMv7-M MPU regions."""
+    def __init__(self):
+        super().__init__("px4_cache_mpu", gdb.COMMAND_USER)
+
+    @report_exception
+    def invoke(self, argument, from_tty):
+        sum_tbl, mpu_tbl, footer = px4.cache_mpu_report(gdb)
+        _CONSOLE.print(sum_tbl)
+        _CONSOLE.print(mpu_tbl)
+        print(footer)
+
+
+class PX4_Dma(gdb.Command):
+    """Inspect active STM32 DMA1/DMA2/BDMA/MDMA/DMAMUX/Ethernet_DMA channels & D-Cache coherency."""
+    def __init__(self):
+        super().__init__("px4_dma", gdb.COMMAND_USER)
+
+    @report_exception
+    def invoke(self, argument, from_tty):
+        tbl, summary = px4.dma_report(gdb)
+        _CONSOLE.print(tbl)
+        print(summary)
+
+
+class PX4_Rtos(gdb.Command):
+    """Inspect NuttX g_mmheap fragmentation, g_intstackalloc ISR stack, and Cortex-M BASEPRI/PRIMASK."""
+    def __init__(self):
+        super().__init__("px4_rtos", gdb.COMMAND_USER)
+
+    @report_exception
+    def invoke(self, argument, from_tty):
+        _CONSOLE.print(px4.rtos_report(gdb))
+
+
+class PX4_Uorb(gdb.Command):
+    """Inspect C++ uORB::DeviceMaster topic nodes, callbacks, and optional decoded ring-buffer payloads."""
+    def __init__(self):
+        super().__init__("px4_uorb", gdb.COMMAND_USER)
+        self.parser = argparse.ArgumentParser(self.__doc__)
+        self.parser.add_argument("filter", nargs="?", default=None, help="Optional regex filter for topic/callback names.")
+        self.parser.add_argument("-d", "--decode", action="store_true", default=False,
+                                 help="Decode latest uORB message struct payload(s) using DWARF types.")
+        self.parser.add_argument("-n", "--samples", type=int, default=1,
+                                 help="Number of recent ring-buffer samples to decode when `--decode` is set.")
+
+    @report_exception
+    def invoke(self, argument, from_tty):
+        args = self.parser.parse_args(shlex.split(argument))
+        tbl, summary = px4.uorb_report(
+            gdb,
+            topic_filter=args.filter,
+            decode_data=args.decode,
+            max_samples=args.samples,
+        )
+        if tbl is not None:
+            _CONSOLE.print(tbl)
+        print(summary)
+
+
+class PX4_WorkQueue(gdb.Command):
+    """Inspect C++ px4::WorkQueue threads, pending queue depths, and attached WorkItem rates/intervals."""
+    def __init__(self):
+        super().__init__("px4_wq", gdb.COMMAND_USER)
+
+    @report_exception
+    def invoke(self, argument, from_tty):
+        tokens = shlex.split(argument)
+        filt = tokens[0] if tokens else None
+        tbl, summary = px4.work_queue_report(gdb, wq_filter=filt)
+        if tbl is not None:
+            _CONSOLE.print(tbl)
+        print(summary)
+
+
+class PX4_Params(gdb.Command):
+    """Inspect active PX4 runtime parameters (`user_config`, `runtime_defaults`, and `px4::parameters`)."""
+    def __init__(self):
+        super().__init__("px4_params", gdb.COMMAND_USER)
+        self.parser = argparse.ArgumentParser(self.__doc__)
+        self.parser.add_argument("filter", nargs="?", default=None, help="Optional regex filter (e.g. 'SER_|EKF2_').")
+        self.parser.add_argument("-a", "--all", action="store_true", default=False,
+                                 help="Include unmodified firmware default parameters even without a regex filter.")
+
+    @report_exception
+    def invoke(self, argument, from_tty):
+        args = self.parser.parse_args(shlex.split(argument))
+        tbl, summary = px4.params_report(gdb, param_filter=args.filter, include_defaults=args.all)
+        if tbl is not None:
+            _CONSOLE.print(tbl)
+        print(summary)
 
 
 # Instantiate all user commands
@@ -384,8 +572,14 @@ PX4_Switch_Task()
 PX4_Relative_Breakpoint()
 PX4_Backtrace()
 PX4_Coredump()
-PX4_Watch_Peripheral(px4._SVD_FILE)
+_P_WATCH_INSTANCE = PX4_Watch_Peripheral(px4._SVD_FILE)
 PX4_Show_Peripheral(px4._SVD_FILE)
+PX4_Cache_Mpu()
+PX4_Dma()
+PX4_Rtos()
+PX4_Uorb()
+PX4_WorkQueue()
+PX4_Params()
 
 
 # Functions for use in GDB scripts
@@ -417,9 +611,22 @@ class PX4_IsValid(gdb.Function):
             return 1
 
 
+class PX4_UptimeUs(gdb.Function):
+    """Returns current PX4 HRT uptime in microseconds across any STM32 HRT timer (`TIM1..TIM17`)."""
+    def __init__(self):
+        super().__init__("px4_uptime_us")
+
+    def invoke(self):
+        try:
+            return int(px4.Device(gdb).uptime)
+        except Exception:
+            return 0
+
+
 # Instantiate all user functions
 PX4_Relative_Location()
 PX4_IsValid()
+PX4_UptimeUs()
 
 
 # Internal development helpers
@@ -442,10 +649,14 @@ class PX4_Reload(gdb.Command):
         importlib.reload(px4.buffer)
         importlib.reload(px4.perf)
         importlib.reload(px4.svd)
+        importlib.reload(px4.cortex_m)
+        importlib.reload(px4.uorb)
+        importlib.reload(px4.params)
         importlib.reload(px4.system_load)
         importlib.reload(px4.task)
         importlib.reload(px4.utils)
-        gdb.execute(f"source /Users/niklaut/dev/Better-Tooling/embedded-debug-tools/src/emdbg/debug/remote/px4.py")
+        gdb.events.stop.disconnect(_P_WATCH_INSTANCE.on_stop)
+        gdb.execute(f"source {Path(__file__).resolve()}")
 
 # Instantiate all internal commands
 PX4_Reload()
@@ -460,4 +671,7 @@ def _px4_pretty_printer(val):
     if stype == "ConsoleBuffer" or stype == "class ConsoleBuffer":
         return px4.ConsoleBuffer(gdb, val)
     return None
+gdb.pretty_printers[:] = [
+    p for p in gdb.pretty_printers if getattr(p, "__name__", "") != "_px4_pretty_printer"
+]
 gdb.pretty_printers.append(_px4_pretty_printer)

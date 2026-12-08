@@ -153,18 +153,23 @@ class Task(Base):
 
     @cached_property
     def stack_used(self) -> int:
-        """The amount of stack used by the thread in bytes"""
-        if not self.stack_ptr: return 0
-        stack_u32p = self.stack_ptr.cast(self._gdb.lookup_type("unsigned int").pointer())
-        # Stack grows from top to bottom, we do a binary search for the
-        # 0xdeadbeef value from the bottom upwards
-        watermark = utils.binary_search_last(stack_u32p, self._STACK_COLOR, hi=self.stack_limit // 4) + 1
-        # validate the binary search (does not seem necessary)
-        # for ii in range(0, watermark):
-        #     if stack_u32p[ii] != self._STACK_COLOR:
-        #         print(f"{self.name}: Correcting stack size from {watermark * 4} to {ii * 4}!")
-        #         return ii * 4
-        return self.stack_limit - watermark * 4
+        """The amount of stack used by the thread in bytes (linear scan immune to uninitialized stack arrays)."""
+        if not self.stack_ptr or not self.stack_limit:
+            return 0
+        try:
+            limit = min(int(self.stack_limit) & ~3, 0x20000)
+            if limit <= 0:
+                return 0
+            words = self.read_memory(int(self.stack_ptr), limit).cast("I")
+            n_words = len(words)
+            first_dirty = n_words
+            for idx in range(n_words):
+                if (int(words[idx]) & 0xFFFF_FFFF) != self._STACK_COLOR:
+                    first_dirty = idx
+                    break
+            return int(self.stack_limit) - first_dirty * 4
+        except Exception:
+            return 0
 
     @cached_property
     def waiting_for(self) -> str:
@@ -186,28 +191,56 @@ class Task(Base):
     @cached_property
     def files(self) -> list["gdb.Value"]:
         """The list of inode pointers the task holds"""
-        filelist = self._tcb["group"]["tg_filelist"]
-        rows = filelist["fl_rows"]
-        files = filelist["fl_files"]
         result = []
-        for ri in range(rows):
-            for ci in range(self._FILE_DESCRIPTORS_PER_BLOCK):
-                file = files[ri][ci]
-                if inode := file["f_inode"]:
-                    result.append(file)
+        try:
+            group = self._tcb["group"]
+            if int(group) in (0, 0xFEEDC0DE):
+                return result
+            filelist = group["tg_filelist"]
+            rows = min(int(filelist["fl_rows"]), 64)
+            files = filelist["fl_files"]
+            if rows <= 0 or int(files) in (0, 0xFEEDC0DE):
+                return result
+            cols = self._FILE_DESCRIPTORS_PER_BLOCK
+            try:
+                row0 = files[0]
+                if int(row0) not in (0, 0xFEEDC0DE):
+                    rt = row0.dereference().type.strip_typedefs()
+                    if rt.code == 2:
+                        lo, hi = rt.range()
+                        cols = hi - lo + 1
+            except Exception:
+                pass
+            for ri in range(rows):
+                row_ptr = files[ri]
+                if int(row_ptr) in (0, 0xFEEDC0DE):
+                    continue
+                for ci in range(cols):
+                    file = row_ptr[ci]
+                    inode = file["f_inode"]
+                    if int(inode) not in (0, 0xFEEDC0DE):
+                        result.append(file)
+        except Exception:
+            pass
         return result
 
     @cached_property
-    def location(self) -> "gdb.Block":
+    def location(self) -> "gdb.Block | int":
         """The block the task is currently executing"""
-        if self.is_current_task:
-            pc = self.read_register("pc")
-        else:
-            pc = self._tcb["xcp"]["regs"][32]
-        block = self.block(pc)
-        while block and not block.function:
-            block = block.superblock
-        return block.function if block else int(pc)
+        try:
+            if self.is_current_task:
+                pc = self.read_register("pc")
+            else:
+                xcp_regs = self._tcb["xcp"]["regs"]
+                n_regs = utils.gdb_len(xcp_regs)
+                pc_idx = _XCP_REGS_MAP["r15"] if n_regs > _XCP_REGS_MAP["r15"] else 15
+                pc = int(xcp_regs[pc_idx])
+            block = self.block(pc)
+            while block and not block.function:
+                block = block.superblock
+            return block.function if block else int(pc)
+        except Exception:
+            return 0
 
     def switch_to(self) -> bool:
         """Switch to this task by writing the register file"""
@@ -258,23 +291,30 @@ class Task(Base):
 
 def all_tasks(gdb) -> list[Task]:
     """Return a list of all tasks"""
-    type_tcb_s = gdb.lookup_type("struct tcb_s").pointer()
+    type_tcb_s = utils.lookup_struct_type(gdb, "struct tcb_s").pointer()
     def _tasks(name):
         tcbs = []
-        if (task_list := gdb.lookup_global_symbol(name)) is None:
+        if (task_list := utils.lookup_global_symbol(gdb, name)) is None:
             return []
-        task_list = task_list.value()
-        current_task = task_list["head"]
-        if current_task:
-            while True:
-                tcbs.append(Task(gdb, current_task.cast(type_tcb_s)))
-                if current_task == task_list["tail"]:
+        try:
+            tl_val = task_list.value()
+            current_task = tl_val["head"]
+            tail_addr = int(tl_val["tail"])
+        except Exception:
+            return []
+        seen: set[int] = set()
+        while current_task:
+            try:
+                addr = int(current_task)
+                if addr in (0, 0xFEEDC0DE) or addr in seen or len(seen) >= 256:
                     break
-                next_task = current_task["flink"]
-                # if next_task["blink"] == current_task:
-                #   LOGGER.error(f"Task linkage is broken in {tasks}!")
-                #   break
-                current_task = next_task
+                seen.add(addr)
+                tcbs.append(Task(gdb, current_task.cast(type_tcb_s)))
+                if addr == tail_addr:
+                    break
+                current_task = current_task["flink"]
+            except Exception:
+                break
         return tcbs
 
     tcbs  = _tasks("g_pendingtasks")
@@ -286,6 +326,7 @@ def all_tasks(gdb) -> list[Task]:
 
 
 _RESTORE_REGISTERS = None
+_SWITCHED_PID: int | None = None
 def task_switch(gdb, pid: int) -> bool:
     """
     Switch to another task.
@@ -295,26 +336,38 @@ def task_switch(gdb, pid: int) -> bool:
     :param pid: the PID of the task to switch to, or <0 to restore initial task.
     :return: Success of switching operation.
     """
-    global _RESTORE_REGISTERS
-    # Restore registers to original task
+    global _RESTORE_REGISTERS, _SWITCHED_PID
+    # Restore registers to original task (strict=True so _RESTORE_REGISTERS stays
+    # intact and raises if any register write fails!)
     if pid < 0:
         if _RESTORE_REGISTERS is not None:
-            Base(gdb).write_registers(_RESTORE_REGISTERS)
+            Base(gdb).write_registers(_RESTORE_REGISTERS, strict=True)
         _RESTORE_REGISTERS = None
+        _SWITCHED_PID = None
         return True
 
     # Otherwise find the new pointer
     tcbs = all_tasks(gdb)
     if (next_task := next((t for t in tcbs if int(t.pid) == pid), None)) is not None:
-        # Find the currently executing task and save their registers
-        if (current_task := next((t for t in tcbs if t.is_current_task), None)) is not None:
-            regs = current_task.switch_from()
+        if _SWITCHED_PID == pid or (_SWITCHED_PID is None and next_task.short_state == "RUN"):
+            print("Task already loaded!")
+            return False
+        if _RESTORE_REGISTERS is None:
+            if (current_task := next((t for t in tcbs if t.is_current_task), None)) is not None:
+                regs = current_task.switch_from()
+            else:
+                regs = Base(gdb).registers
         else:
-            regs = Base(gdb).registers
-        # We only care about the first register set for restoration
+            regs = _RESTORE_REGISTERS
+        if _SWITCHED_PID is not None and next_task.short_state == "RUN":
+            Base(gdb).write_registers(_RESTORE_REGISTERS, strict=True)
+            _SWITCHED_PID = None
+            print(f"Switched to task '{next_task.name}' ({pid}).")
+            return True
         if next_task.switch_to():
             if _RESTORE_REGISTERS is None:
                 _RESTORE_REGISTERS = regs
+            _SWITCHED_PID = pid
             print(f"Switched to task '{next_task.name}' ({pid}).")
             return True
 
@@ -369,7 +422,7 @@ def all_tasks_as_table(gdb, sort_key: str = None, with_stack_usage: bool = True,
 
         # Find the file names or just the number of file descriptors
         if with_file_names:
-            file_names = [task.read_string(f["f_inode"]["i_name"]) for f in task.files]
+            file_names = [_format_inode_name(task, f["f_inode"]) for f in task.files]
             file_description = ", ".join(sorted(list(set(file_names))))
         else:
             file_description = len(task.files)
@@ -390,7 +443,7 @@ def all_tasks_as_table(gdb, sort_key: str = None, with_stack_usage: bool = True,
 
     # Sort the rows by PID by default and format the table
     for row in sorted(rows, key=lambda l: l[1] if sort_key is None else sort_key):
-        table.add_row(*[r if isinstance(r, Text) else str(r) for r in row],
+        table.add_row(*[r if isinstance(r, Text) else Text(str(r)) for r in row],
                       style="bold blue" if row[11] == "RUN" else None)
 
     # Add the task information
@@ -398,16 +451,57 @@ def all_tasks_as_table(gdb, sort_key: str = None, with_stack_usage: bool = True,
     sleeping = sum(1 for t in tasks if t.is_waiting)
     output = f"Processes: {len(tasks)} total, {running} running, {sleeping} sleeping\n"
 
-    # Add CPU utilization and guard against division by zero
-    if not interval_us: interval_us = total_interval_us
-    user = 100 * total_user_us / interval_us;
-    idle = 100 * total_idle_us / interval_us;
-    sched = 100 * (interval_us - total_idle_us - total_user_us) / interval_us;
+    # Add CPU utilization and guard against division by zero or sub-tick timing skew
+    if not interval_us:
+        interval_us = total_interval_us
+    denom_us = max(1, interval_us, total_idle_us + total_user_us)
+    user = 100.0 * total_user_us / denom_us
+    idle = 100.0 * total_idle_us / denom_us
+    sched = max(0.0, 100.0 * (denom_us - total_idle_us - total_user_us) / denom_us)
     output += f"CPU usage: {user:.1f}% tasks, {sched:.1f}% sched, {idle:.1f}% idle\n"
+
+    # Dedicated ISR stack watermark (if CONFIG_ARCH_INTERRUPTSTACK is enabled)
+    if with_stack_usage:
+        from .cortex_m import interrupt_stack_info
+        if isr_stk := interrupt_stack_info(gdb):
+            output += (
+                f"Interrupt stack: {isr_stk['used']}/{isr_stk['limit']}B used "
+                f"({isr_stk['percent']:.1f}%) @ {isr_stk['base']:#x}..{isr_stk['top']:#x}\n"
+            )
 
     # Uptime finally
     output += f"Uptime: {Device(gdb).uptime/1e6:.2f}s total, {interval_us/1e6:.2f}s interval\n"
     return table, output
+
+
+_NUTTX_INODE_TYPE_LABELS = {
+    0x04: "<sem>",
+    0x05: "<mqueue>",
+    0x06: "<shm>",
+    0x08: "<link>",
+    0x09: "<socket>",
+}
+
+
+def _format_inode_name(task: Task, inode: "gdb.Value") -> str:
+    """Return a display name for a NuttX inode, labeling unnamed socket/special inodes."""
+    name = task.read_string(inode["i_name"]).strip()
+    if name:
+        return name
+    try:
+        itype = int(inode["i_flags"]) & 0x0F
+        if label := _NUTTX_INODE_TYPE_LABELS.get(itype):
+            return label
+    except Exception:
+        pass
+    try:
+        ops_descr = (task.description_at(inode["u"]["i_ops"]) or task.description_at(inode) or "").lower()
+        for kw, label in (("sock", "<socket>"), ("pipe", "<pipe>"), ("eventfd", "<eventfd>"), ("epoll", "<epoll>")):
+            if kw in ops_descr:
+                return label
+    except Exception:
+        pass
+    return "<anon>"
 
 
 def all_files_as_table(gdb, sort_key: str = None) -> Table | None:
@@ -433,7 +527,7 @@ def all_files_as_table(gdb, sort_key: str = None) -> Table | None:
     for addr, inode in files.items():
         rows.append((hex(addr),
                      hex(inode["i_private"]) if inode["i_private"] else "",
-                     task.read_string(inode["i_name"]),
+                     _format_inode_name(task, inode),
                      ", ".join(sorted(t.name for t in file_tasks[addr]))))
     # sort and add rows
     table = Table(box=rich.box.MINIMAL_DOUBLE_HEAD)
@@ -442,5 +536,5 @@ def all_files_as_table(gdb, sort_key: str = None) -> Table | None:
     table.add_column("Name")
     table.add_column("Tasks")
     for row in sorted(rows, key=lambda l: l[2] if sort_key is None else sort_key):
-        table.add_row(*row)
+        table.add_row(*[Text(str(c)) for c in row])
     return table

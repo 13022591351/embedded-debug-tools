@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from __future__ import annotations
+from . import utils
 from .base import Base
 from .utils import format_units
 from typing import Callable, Any
@@ -9,6 +10,14 @@ import rich.box, rich.markup
 from rich.table import Table
 from functools import cached_property
 import math
+
+
+def _unwrap_perf_val(val):
+    """Unwraps PX4 1.18+ `PerfVar<T>` / `px4::atomic<T>` (`._value`) while preserving scalar compatibility."""
+    try:
+        return val["_value"]
+    except Exception:
+        return val
 
 
 class PerfCounter(Base):
@@ -36,7 +45,7 @@ class PerfCounter(Base):
     @cached_property
     def events(self) -> int:
         """How many events were counted"""
-        return int(self._perf["event_count"])
+        return int(_unwrap_perf_val(self._perf["event_count"]))
 
     @cached_property
     def _types(self):
@@ -62,7 +71,7 @@ class PerfCounter(Base):
         Only applies to Elapsed counters.
         """
         if self.type == "PC_ELAPSED":
-            return int(self._perf["time_total"])
+            return int(_unwrap_perf_val(self._perf["time_total"]))
         return None
 
     @cached_property
@@ -72,7 +81,7 @@ class PerfCounter(Base):
         Only applies to Interval counters.
         """
         if self.type == "PC_INTERVAL":
-            return int(self._perf["time_first"])
+            return int(_unwrap_perf_val(self._perf["time_first"]))
         return None
 
     @cached_property
@@ -82,7 +91,7 @@ class PerfCounter(Base):
         Only applies to Interval counters.
         """
         if self.type == "PC_INTERVAL":
-            return int(self._perf["time_last"])
+            return int(_unwrap_perf_val(self._perf["time_last"]))
         return None
 
     @cached_property
@@ -104,7 +113,7 @@ class PerfCounter(Base):
         if self.type == "PC_ELAPSED":
             return self.elapsed / self.events if self.events else 0
         elif self.type == "PC_INTERVAL":
-            return (self.last - self.first) / self.events if self.events else 0
+            return (self.last - self.first) / (self.events - 1) if self.events > 1 else 0
         return None
 
     @cached_property
@@ -114,7 +123,7 @@ class PerfCounter(Base):
         Only applies to Elapsed and Interval counters.
         """
         if self.type in ["PC_ELAPSED", "PC_INTERVAL"]:
-            return int(self._perf["time_least"])
+            return int(_unwrap_perf_val(self._perf["time_least"]))
         return None
 
     @cached_property
@@ -124,7 +133,7 @@ class PerfCounter(Base):
         Only applies to Elapsed and Interval counters.
         """
         if self.type in ["PC_ELAPSED", "PC_INTERVAL"]:
-            return int(self._perf["time_most"])
+            return int(_unwrap_perf_val(self._perf["time_most"]))
         return None
 
     @cached_property
@@ -134,7 +143,10 @@ class PerfCounter(Base):
         Only applies to Elapsed and Interval counters.
         """
         if self.type in ["PC_ELAPSED", "PC_INTERVAL"]:
-            return 1e6 * math.sqrt(float(self._perf["M2"]) / (self.events - 1)) if self.events > 1 else 0
+            if self.events > 1:
+                variance = max(0.0, float(_unwrap_perf_val(self._perf["M2"])) / (self.events - 1))
+                return 1e6 * math.sqrt(variance)
+            return 0
         return None
 
 
@@ -149,18 +161,29 @@ def all_perf_counters_as_table(gdb, filter_: Callable[[PerfCounter], bool] = Non
     :param sort_key: A function to sort the perf counters by key.
     :returns: A rich table with all perf counters or `None` if no counters found.
     """
-    if (queue := gdb.lookup_static_symbol("perf_counters")) is None:
+    if (queue := utils.lookup_static_symbol(gdb, "perf_counters")) is None:
         return None
-    queue = queue.value()
-    item, tail = queue["head"], queue["tail"]
+    try:
+        queue = queue.value()
+        item, tail = queue["head"], queue["tail"]
+        tail_addr = int(tail)
+    except Exception:
+        return None
     counters = []
-    loop_count = 0
-    while item and item != tail:
-        pc = PerfCounter(gdb, item)
-        counters.append(pc)
-        item = item["flink"]
-        loop_count += 1
-        if loop_count > 1000: break
+    seen: set[int] = set()
+    while item:
+        try:
+            addr = int(item)
+            if addr in (0, 0xFEEDC0DE) or addr in seen or len(seen) >= 1000:
+                break
+            seen.add(addr)
+            pc = PerfCounter(gdb, item)
+            counters.append(pc)
+            if addr == tail_addr:
+                break
+            item = item["flink"]
+        except Exception:
+            break
     # Filter may result in no matches
     if not counters:
         return None

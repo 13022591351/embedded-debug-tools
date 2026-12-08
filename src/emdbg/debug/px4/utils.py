@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from __future__ import annotations
+import os
 import re
 import math
 
@@ -10,32 +11,346 @@ from itertools import zip_longest
 from pathlib import Path
 
 
+def _extract_primary_elf_path(gdb, primary_elf: str | None = None) -> str | None:
+    """Returns the resolved filesystem path of GDB's primary symbol/executable file."""
+    cand = primary_elf
+    if not cand:
+        try:
+            ps_fn = getattr(gdb, "current_progspace", None)
+            ps = ps_fn() if callable(ps_fn) else (gdb.progspaces()[0] if gdb.progspaces() else None)
+            if ps is not None:
+                cand = getattr(ps, "filename", None)
+                if not cand:
+                    sf = getattr(ps, "symbol_file", None)
+                    cand = getattr(sf, "filename", sf) if sf is not None else None
+        except Exception:
+            cand = None
+    if not cand:
+        return None
+    try:
+        return os.path.realpath(str(cand))
+    except Exception:
+        return str(cand)
+
+
+def objfile_priority_rank(filename: str | None, primary_real: str | None = None) -> int:
+    """
+    Ranks an ELF objfile so symbols shared between the main PX4 firmware and an
+    auxiliary `add-symbol-file` `bootloader.elf` (e.g. `sched_lock`, `nxsem_post`,
+    `irq_dispatch`, `g_mmheap`, `g_intstackalloc`) always resolve to the main
+    firmware first:
+      0 -> exact match with primary `symbol-file` / `progspace.filename`
+      1 -> any non-bootloader objfile
+      2 -> auxiliary `*bootloader*` objfile
+    """
+    if not filename:
+        return 1
+    try:
+        f_real = os.path.realpath(str(filename))
+    except Exception:
+        f_real = str(filename)
+    if primary_real and f_real == primary_real:
+        return 0
+    base = os.path.basename(f_real).lower()
+    if "bootloader" in base:
+        return 2
+    return 1
+
+
+def ordered_objfiles(gdb, primary_elf: str | None = None) -> list:
+    """Returns `gdb.objfiles()` stably sorted with the primary non-bootloader ELF first."""
+    try:
+        objs = list(gdb.objfiles() or [])
+    except Exception:
+        return []
+    if len(objs) <= 1:
+        return objs
+    primary_real = _extract_primary_elf_path(gdb, primary_elf=primary_elf)
+    return sorted(
+        objs,
+        key=lambda o: objfile_priority_rank(getattr(o, "filename", None), primary_real),
+    )
+
+
+def lookup_global_symbol(gdb, name: str, domain: int | None = None, primary_elf: str | None = None):
+    """
+    Looks up a global symbol prioritizing the primary firmware `objfile` over
+    auxiliary `bootloader.elf` symbol tables and independent of the halted frame's CU.
+    """
+    loc_opt = getattr(gdb, "SYMBOL_LOC_OPTIMIZED_OUT", None)
+    opt_fallback = None
+    objs = ordered_objfiles(gdb, primary_elf=primary_elf)
+    for obj in objs:
+        fn = getattr(obj, "lookup_global_symbol", None)
+        if not callable(fn):
+            continue
+        try:
+            sym = fn(name, domain) if domain is not None else fn(name)
+        except TypeError:
+            sym = fn(name)
+        except Exception:
+            sym = None
+        if sym is not None:
+            if loc_opt is not None and getattr(sym, "addr_class", None) == loc_opt:
+                opt_fallback = opt_fallback or sym
+                continue
+            return sym
+    try:
+        fn_g = getattr(gdb, "lookup_global_symbol", None)
+        if callable(fn_g):
+            return fn_g(name, domain) if domain is not None else fn_g(name)
+    except TypeError:
+        return gdb.lookup_global_symbol(name)
+    except Exception:
+        pass
+    return opt_fallback
+
+
+def lookup_static_symbol(gdb, name: str, domain: int | None = None, primary_elf: str | None = None):
+    """
+    Looks up a file-static symbol prioritizing the primary firmware `objfile` over
+    auxiliary `bootloader.elf` symbol tables and skipping `<optimized out>` TUs.
+    """
+    loc_opt = getattr(gdb, "SYMBOL_LOC_OPTIMIZED_OUT", None)
+    opt_fallback = None
+    objs = ordered_objfiles(gdb, primary_elf=primary_elf)
+    for obj in objs:
+        fn = getattr(obj, "lookup_static_symbol", None)
+        if not callable(fn):
+            continue
+        try:
+            sym = fn(name, domain) if domain is not None else fn(name)
+        except TypeError:
+            sym = fn(name)
+        except Exception:
+            sym = None
+        if sym is not None:
+            if loc_opt is not None and getattr(sym, "addr_class", None) == loc_opt:
+                opt_fallback = opt_fallback or sym
+                continue
+            return sym
+    try:
+        fn_s = getattr(gdb, "lookup_static_symbol", None)
+        if callable(fn_s):
+            return fn_s(name, domain) if domain is not None else fn_s(name)
+    except TypeError:
+        return gdb.lookup_static_symbol(name)
+    except Exception:
+        pass
+    return opt_fallback
+
+
+def lookup_struct_type(gdb, struct_name: str, primary_elf: str | None = None):
+    """
+    Looks up a complete C/C++ struct/typedef `gdb.Type` prioritizing the primary
+    firmware `objfile` (`SYMBOL_STRUCT_DOMAIN` / `SYMBOL_TYPES_DOMAIN`) over
+    auxiliary `bootloader.elf` definitions and opaque forward declarations.
+    """
+    raw = struct_name.strip()
+    tag = raw[7:].strip() if raw.startswith("struct ") else raw
+    domains = [
+        d for d in (
+            getattr(gdb, "SYMBOL_STRUCT_DOMAIN", None),
+            getattr(gdb, "SYMBOL_TYPES_DOMAIN", None),
+        )
+        if d is not None
+    ]
+    for obj in ordered_objfiles(gdb, primary_elf=primary_elf):
+        for dom in domains:
+            for attr in ("lookup_global_symbol", "lookup_static_symbol"):
+                fn = getattr(obj, attr, None)
+                if not callable(fn):
+                    continue
+                for q in (tag, f"struct {tag}"):
+                    try:
+                        sym = fn(q, dom)
+                    except Exception:
+                        sym = None
+                    if sym is not None and getattr(sym, "type", None) is not None:
+                        st = sym.type.strip_typedefs()
+                        if getattr(st, "sizeof", 0) > 0:
+                            return st
+    for q in (f"struct {tag}", tag):
+        try:
+            return gdb.lookup_type(q)
+        except Exception:
+            pass
+    raise RuntimeError(f"Struct type not found: {struct_name}")
+
+
+def _extract_symbol_address(sym) -> int | None:
+    if sym is None:
+        return None
+    try:
+        v = sym.value()
+        if v.address is not None:
+            addr = int(v.address)
+            if addr != 0 or str(sym.name) in ("_vectors", "__start", "Reset_Handler"):
+                return addr
+        addr = int(v)
+        if addr != 0:
+            return addr
+    except Exception:
+        pass
+    return None
+
+
+def resolve_symbol_address(
+    gdb,
+    spec: str,
+    primary_elf: str | None = None,
+    *,
+    is_code: bool = False,
+) -> int | None:
+    """
+    Resolves a C/C++/asm symbol or `file:line` to its target memory address,
+    strictly prioritizing the primary firmware ELF (`progspaces()[0].filename` /
+    `primary_elf` / non-bootloader objfiles) over auxiliary `bootloader.elf`.
+    """
+    s = spec.strip()
+    if not s:
+        return None
+    primary_real = _extract_primary_elf_path(gdb, primary_elf=primary_elf)
+    is_line_spec = bool(re.search(r":\d+$", s))
+
+    # 1. Exact DWARF symbol lookup per-objfile in priority order (primary ELF -> non-bootloader -> bootloader)
+    if not is_line_spec:
+        cands = [s]
+        if s.endswith("()"):
+            cands.append(s[:-2].strip())
+        for obj in ordered_objfiles(gdb, primary_elf=primary_elf):
+            for q in cands:
+                for attr in ("lookup_global_symbol", "lookup_static_symbol"):
+                    fn = getattr(obj, attr, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        sym = fn(q)
+                    except Exception:
+                        sym = None
+                    addr = _extract_symbol_address(sym)
+                    if addr is not None:
+                        return (addr & ~1) if is_code else addr
+
+    # 2. `gdb.decode_line` sorted by `objfile_priority_rank` (handles `file.cpp:123` AND overloaded C++ methods!)
+    decode_fn = getattr(gdb, "decode_line", None)
+    if callable(decode_fn) and (is_line_spec or re.fullmatch(r"[A-Za-z_~][\w:~<>(), *&]*", s)):
+        try:
+            unparsed, sals = decode_fn(s)
+            if not unparsed and sals:
+                valid_sals = [sal for sal in sals if sal is not None and getattr(sal, "pc", None)]
+                if valid_sals:
+                    valid_sals.sort(
+                        key=lambda sal: objfile_priority_rank(
+                            getattr(getattr(getattr(sal, "symtab", None), "objfile", None), "filename", None),
+                            primary_real,
+                        )
+                    )
+                    best = valid_sals[0]
+                    pc = int(best.pc)
+                    if not is_line_spec and is_code:
+                        # Snap back from post-prologue line PC to exact function entry when available
+                        try:
+                            blk = gdb.block_for_pc(pc)
+                            while blk and not blk.function:
+                                blk = blk.superblock
+                            if blk and int(blk.start):
+                                pc = int(blk.start)
+                        except Exception:
+                            pass
+                    return (pc & ~1) if is_code else pc
+        except Exception:
+            pass
+
+    # 3. Minimal `.symtab` fallback grouped by `Object file <path>:` (handles `.S` assembly symbols without DWARF)
+    if not is_line_spec and re.fullmatch(r"[A-Za-z_][\w:]*", s):
+        try:
+            raw = gdb.execute("maint print msymbols", to_string=True) or ""
+        except Exception:
+            raw = ""
+        if raw:
+            cur_rank = 1
+            best_hits: list[tuple[int, int]] = []
+            bare = s[:-2].strip() if s.endswith("()") else s
+            for ln in raw.splitlines():
+                if m_obj := re.match(r"^\s*Object file\s+(.+):\s*$", ln):
+                    cur_rank = objfile_priority_rank(m_obj.group(1).strip(), primary_real)
+                    continue
+                m_sym = re.match(r"^\[\s*\d+\]\s+\S+\s+(0x[0-9a-fA-F]+)\s+(\S+)(?:\s+(.*))?$", ln)
+                if not m_sym:
+                    continue
+                addr = int(m_sym.group(1), 16)
+                mangled = m_sym.group(2)
+                tail = m_sym.group(3) or ""
+                demangled = tail.split(" section ", 1)[0].strip() if " section " in tail else ""
+                demangled_base = demangled.split("(", 1)[0].strip() if demangled else ""
+                if addr != 0 and (
+                    mangled == bare
+                    or demangled == s
+                    or demangled == bare
+                    or (demangled_base and demangled_base == bare)
+                ):
+                    best_hits.append((cur_rank, (addr & ~1) if is_code else addr))
+                    if cur_rank == 0:
+                        return best_hits[-1][1]
+            if best_hits:
+                best_hits.sort(key=lambda item: item[0])
+                return best_hits[0][1]
+
+    return None
+
+
 # -----------------------------------------------------------------------------
 def gdb_getfield(value: "gdb.Value", name: str, default=None):
-    """Find the field of a struct/class by name"""
-    for f in value.type.fields():
+    """
+    Find the field of a struct/class (or pointer/reference to struct/class) by name.
+    Automatically dereferences pointer types (`t.code == t.pointer().code`) so callers
+    can pass either `sem_t` or `sem_t *` transparently.
+    """
+    if value is None:
+        return default
+    t = value.type.strip_typedefs()
+    ptr_code = t.pointer().code
+    while t.code == ptr_code:
+        if int(value) == 0:
+            return default
+        value = value.dereference()
+        t = value.type.strip_typedefs()
+    try:
+        fields = t.fields()
+    except Exception:
+        try:
+            value = value.referenced_value()
+            t = value.type.strip_typedefs()
+            fields = t.fields()
+        except Exception:
+            return default
+    for f in fields:
         if name == f.name:
             return value[name]
     return default
 
 
 def gdb_iter(obj):
-    """yields the values in an array or value with a range"""
+    """Yields the values in a GDB array or value with an inclusive `type.range()`."""
     if hasattr(obj, "value"):
         obj = obj.value()
-    if hasattr(obj.type, "range"):
-        for ii in range(*obj.type.range()):
+    t = obj.type.strip_typedefs()
+    if t.code == 2:  # gdb.TYPE_CODE_ARRAY
+        start, stop = t.range()
+        for ii in range(start, stop + 1):
             yield obj[ii]
-    else:
-        return []
+
 
 def gdb_len(obj) -> int:
-    """Computes the length of a gdb object"""
-    if hasattr(obj.type, "range"):
-        start, stop = obj.type.range()
-        return stop - start
-    else:
-        return 1
+    """Computes the element count of a GDB array (`type.range()` returns inclusive bounds)."""
+    if hasattr(obj, "value"):
+        obj = obj.value()
+    t = obj.type.strip_typedefs()
+    if t.code == 2:  # gdb.TYPE_CODE_ARRAY
+        start, stop = t.range()
+        return stop - start + 1
+    return 1
 
 def gdb_backtrace(gdb) -> str:
     """
@@ -69,28 +384,35 @@ def gdb_backtrace(gdb) -> str:
 
     :return: the selected frame's backtrace without resolving function argument
     """
-    frame = gdb.selected_frame()
+    try:
+        frame = gdb.selected_frame()
+    except Exception as exc:
+        return f"<unable to select frame: {exc}>"
     index = 0
     output = []
-    while(frame and frame.is_valid()):
-        pc = frame.pc()
-        if pc > 0xffff_ff00:
-            output.append(f"#{index: <2} <signal handler called>")
-        else:
-            line = "??"
-            file = "??"
-            if sal := frame.find_sal():
-                line = sal.line
-                if sal.symtab:
-                    file = sal.symtab.fullname()
-            if func := frame.function():
-                func = func.print_name
-                if not func.endswith(")"): func += "()"
+    while frame and frame.is_valid() and index < 128:
+        try:
+            pc = int(frame.pc())
+            if pc > 0xffff_ff00:
+                output.append(f"#{index: <2} <signal handler called>")
             else:
-                func = "??"
-            output.append(f"#{index: <2} 0x{pc:08x} in {func} at {file}:{line}")
-        frame = frame.older()
-        index += 1
+                line = "??"
+                file = "??"
+                if sal := frame.find_sal():
+                    line = sal.line
+                    if sal.symtab:
+                        file = sal.symtab.fullname()
+                if func := frame.function():
+                    func = func.print_name
+                    if not func.endswith(")"): func += "()"
+                else:
+                    func = "??"
+                output.append(f"#{index: <2} 0x{pc:08x} in {func} at {file}:{line}")
+            frame = frame.older()
+            index += 1
+        except Exception as exc:
+            output.append(f"#{index: <2} <backtrace unwind stopped: {exc}>")
+            break
     return "\n".join(output)
 
 def gdb_relative_location(gdb, location) -> str:
@@ -109,54 +431,150 @@ def gdb_relative_location(gdb, location) -> str:
 
     :return: absolute location string `file:line_number`
     """
-    parts = location.split(":")
+    # Split ONLY on single `:` separators so C++ `ns::Class::method` scopes stay intact!
+    parts = re.split(r"(?<!:):(?!:)", location.strip())
     file_name = None
-    if len(parts) == 3:
-        file_name, function_name, line_pattern = parts
-    elif len(parts) == 2:
+    if len(parts) == 2:
         function_name, line_pattern = parts
+    elif len(parts) == 3:
+        file_name, function_name, line_pattern = parts
+    elif len(parts) > 3:
+        if any(ch in parts[0] for ch in (".", "/", "\\")):
+            file_name, function_name, line_pattern = parts[0], parts[1], ":".join(parts[2:])
+        else:
+            function_name, line_pattern = parts[0], ":".join(parts[1:])
     else:
-        raise ValueError(f"Unknown location format '{location}'!")()
+        raise ValueError(
+            f"Unknown location format '{location}'! Expected '[file:]function:+offset' or '[file:]function:regex'."
+        )
 
-    function = gdb.lookup_global_symbol(function_name, gdb.SYMBOL_VAR_DOMAIN)
-    if function is None:
-        # Multiple static symbols may exists, we use the filename to arbitrate
-        if functions := gdb.lookup_static_symbols(function_name, gdb.SYMBOL_VAR_DOMAIN):
-            file_functions = [(f.symtab.fullname(), f) for f in functions]
-            # Arbitrate using file name hint
-            if file_name is not None:
-                file_functions = [f for f in file_functions if file_name in f[0]]
-            if len(file_functions) == 1:
-                function = file_functions[0][1]
-            else:
-                raise ValueError("Multiple functions found:\n - " + "\n - ".join(functions))
-    if function is None:
-        raise ValueError(f"Cannot find function name '{function_name}'")
-    assert function.is_function
+    file = None
+    func_start_line = None
+    pc_range: tuple[int, int] | None = None
 
-    # Find source file and line numbers: how to use file_name?
-    file = function.symtab.fullname()
-    line_numbers = function.symtab.linetable().source_lines()
-    lmin, lmax = min(line_numbers), max(line_numbers)
+    primary_real = _extract_primary_elf_path(gdb)
+
+    # 1. Prefer `gdb.decode_line(...)`, which natively resolves C++ `Class::method`,
+    #    overloads, namespaces, templates, and static functions!
+    candidates: list[tuple[int, str, int, tuple[int, int] | None, str]] = []
+    try:
+        spec = f"{file_name}:{function_name}" if file_name and "/" not in file_name else function_name
+        _, sals = gdb.decode_line(spec)
+        if sals:
+            for sal in sals:
+                if not sal or not sal.symtab:
+                    continue
+                fname = sal.symtab.fullname()
+                if file_name and file_name not in fname:
+                    continue
+                obj_fn = getattr(getattr(sal.symtab, "objfile", None), "filename", None)
+                rank = objfile_priority_rank(obj_fn, primary_real)
+                blk_range = None
+                func_label = function_name
+                if sal.pc:
+                    try:
+                        blk = gdb.block_for_pc(int(sal.pc))
+                        while blk and not blk.function:
+                            blk = blk.superblock
+                        if blk:
+                            blk_range = (int(blk.start), int(blk.end))
+                            if blk.function:
+                                func_label = blk.function.print_name
+                    except Exception:
+                        pass
+                candidates.append((rank, fname, int(sal.line), blk_range, func_label))
+    except Exception:
+        candidates = []
+
+    # 2. Fallback to symbol table lookup (`lookup_global_symbol` / `lookup_static_symbols`)
+    if not candidates:
+        sym = lookup_global_symbol(gdb, function_name, getattr(gdb, "SYMBOL_VAR_DOMAIN", None))
+        if sym is not None and sym.symtab:
+            fname = sym.symtab.fullname()
+            if not file_name or file_name in fname:
+                obj_fn = getattr(getattr(sym.symtab, "objfile", None), "filename", None)
+                rank = objfile_priority_rank(obj_fn, primary_real)
+                blk_range = None
+                try:
+                    blk = gdb.block_for_pc(int(sym.value().address))
+                    while blk and not blk.function:
+                        blk = blk.superblock
+                    if blk:
+                        blk_range = (int(blk.start), int(blk.end))
+                except Exception:
+                    pass
+                candidates.append((rank, fname, int(sym.line), blk_range, sym.print_name))
+        else:
+            if functions := gdb.lookup_static_symbols(function_name, gdb.SYMBOL_VAR_DOMAIN):
+                for f in functions:
+                    if not f.symtab:
+                        continue
+                    fname = f.symtab.fullname()
+                    if file_name is not None and file_name not in fname:
+                        continue
+                    obj_fn = getattr(getattr(f.symtab, "objfile", None), "filename", None)
+                    rank = objfile_priority_rank(obj_fn, primary_real)
+                    candidates.append((rank, fname, int(f.line), None, f.print_name))
+
+    # Prefer primary firmware ELF (`rank == 0/1`) over auxiliary `bootloader.elf` (`rank == 2`)
+    # when the same NuttX source function exists in both ELFs!
+    if candidates:
+        best_rank = min(c[0] for c in candidates)
+        if best_rank < 2 and any(c[0] == 2 for c in candidates):
+            candidates = [c for c in candidates if c[0] < 2]
+        candidates.sort(key=lambda c: c[0])
+
+    # Deduplicate identical `(file, start_line)` entries
+    dedup: dict[tuple[str, int], tuple[str, int, tuple[int, int] | None, str]] = {}
+    for _, fn_c, ln_c, rng_c, lbl_c in candidates:
+        dedup.setdefault((fn_c, ln_c), (fn_c, ln_c, rng_c, lbl_c))
+    unique_cands = list(dedup.values())
+
+    if not unique_cands:
+        raise ValueError(f"Cannot find function '{function_name}'" + (f" in '{file_name}'" if file_name else ""))
+    if len(unique_cands) > 1 and line_pattern.startswith("+"):
+        desc = "\n - ".join(f"{c[0]}:{c[1]} ({c[3]})" for c in unique_cands)
+        raise ValueError(f"Multiple functions matched '{function_name}':\n - {desc}")
+
+    file, func_start_line, pc_range, _ = unique_cands[0]
 
     if line_pattern.startswith("+"):
-        # line offset relative to function
-        line = int(line_pattern[1:]) + function.line
-    else:
-        # regex line pattern, read source file and find the line
-        lines = Path(file).read_text().splitlines()
-        lines = list(enumerate(lines[lmin:lmax]))
-        for ii, line in lines:
-            if re.search(line_pattern, line):
-                line = lmin + ii
-                break
-        else:
-            lines = "\n  ".join(f"{lmin+l[0]:>4}: {l[1]}" for l in lines)
-            raise ValueError(f"Cannot find source line for '{line_pattern}'!\n"
-                f"Function '{function_name}' stretches over lines {lmin}-{lmax}.\n")
-                # f"Available source lines are:\n  {lines}")
+        line = int(line_pattern[1:]) + func_start_line
+        return f"{file}:{line}"
 
-    return f"{file}:{line}"
+    # Regex search across the matched function(s)'s own 1-based source line range!
+    for cand_file, cand_start_line, cand_pc_range, _ in unique_cands:
+        if not Path(cand_file).is_file():
+            raise FileNotFoundError(f"Source file not found on host: '{cand_file}'")
+        src_lines = Path(cand_file).read_text(errors="replace").splitlines()
+        lmin = max(1, cand_start_line)
+        lmax = len(src_lines)
+
+        try:
+            # Restrict line search to linetable entries falling inside this function's PC block
+            sal_probe = gdb.decode_line(f"{cand_file}:{cand_start_line}")[1]
+            symtab = sal_probe[0].symtab if sal_probe else None
+            if symtab is not None and cand_pc_range is not None:
+                pc_lo, pc_hi = cand_pc_range
+                fn_lines = [
+                    int(entry.line)
+                    for entry in symtab.linetable()
+                    if entry.line > 0 and pc_lo <= int(entry.pc) < pc_hi
+                ]
+                if fn_lines:
+                    lmin = min(lmin, min(fn_lines))
+                    lmax = min(len(src_lines), max(fn_lines))
+        except Exception:
+            pass
+
+        for lineno in range(lmin, min(lmax, len(src_lines)) + 1):
+            if re.search(line_pattern, src_lines[lineno - 1]):
+                return f"{cand_file}:{lineno}"
+
+    raise ValueError(
+        f"Cannot find source line matching '{line_pattern}' in function '{function_name}' "
+        f"({file}:{lmin}-{lmax})."
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -238,31 +656,39 @@ def format_units(value: int | float | None, prefixes: dict[str, int] | str,
     :param if_zero: A string to be returned when the value is zero.
     """
     if value is None: return ""
+    if isinstance(value, float) and (value != value or abs(value) == float("inf")):
+        return str(value)
     if if_zero is not None and value == 0: return if_zero
 
     # Find the correct prefix from a list of predefined common prefixes
     _found = False
-    if prefixes.startswith("t:"):
+    if isinstance(prefixes, str) and prefixes.startswith("t:"):
         time_units = {"ns": 1e3, "µs": 1e3, "ms": 1e3, "s": 60, "m": 60, "h": 24, "d": 365.25/12}
         prefixes = prefixes.split(":")[1]
         prefixes = {k:v for k, v in time_units.items() if _found or (_found := (k == prefixes))}
-    elif prefixes.startswith("si:"):
+    elif isinstance(prefixes, str) and prefixes.startswith("si:"):
         prefixes = prefixes.split(":")[1]
         prefixes = {k:1e3 for k in ["n", "µ", "m", "", "k", "M", "G", "T"]
                     if _found or (_found := (k == prefixes))}
 
-    # Divide the value until it is smaller than the next largest prefix
+    # Divide the value until its magnitude is smaller than the next largest prefix
+    prefix = ""
     for prefix, factor in prefixes.items():
-        if value < factor: break
+        if abs(value) < factor: break
         value /= factor
 
-    # Format the value
-    value = f"{value:{fmt or ''}}"
-    value_stripped = value.rstrip("0").rstrip(".")
+    # Format the value (only strip trailing fractional zeros after a decimal point!)
+    value_str = f"{value:{fmt or ''}}"
+    if "." in value_str:
+        value_stripped = value_str.rstrip("0").rstrip(".")
+    else:
+        value_stripped = value_str
+    if value_stripped in ("-0", ""):
+        value_stripped = "0"
     if if_zero is not None and value_stripped == "0": return if_zero
     # pad the value to the right to align it
     padding = max(len(p) for p in prefixes.keys()) - len(prefix)
-    padding += len(value) - len(value_stripped)
+    padding += len(value_str) - len(value_stripped)
     return f"{value_stripped}{padding * ' '}{prefix}{unit or ''}"
 
 

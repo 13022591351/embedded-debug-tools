@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import re
+import weakref
 from . import utils
 from functools import cached_property
 
@@ -24,8 +25,8 @@ class Base:
         global _CACHED_OBJECTS
         if _CACHED_OBJECTS is None:
             gdb.events.stop.connect(_invalidate_cached_properties)
-            _CACHED_OBJECTS = []
-        _CACHED_OBJECTS.append(self)
+            _CACHED_OBJECTS = weakref.WeakSet()
+        _CACHED_OBJECTS.add(self)
 
     def _invalidate(self):
         for key, value in self.__class__.__dict__.items():
@@ -45,26 +46,34 @@ class Base:
         value = int(frame.read_register(name).format_string(format="x"), 16)
         return value
 
-    def write_register(self, name: str, value: int):
+    def write_register(self, name: str, value: int, *, strict: bool = False):
         """Writes a value into the named register"""
         try:
             # casting to (void*) allows setting the FPU registers with raw!
             self._gdb.execute(f"set ${name} = (void*){int(value):#x}")
         except Exception as e:
+            if strict:
+                raise
             print(e)
 
-    def write_registers(self, values: dict[str, int]):
-        """Writes all named registers into the CPU"""
+    def write_registers(self, values: dict[str, int], *, strict: bool = False):
+        """Writes all named registers into the CPU without clobbering active PSP `$sp` with `$msp`."""
+        has_explicit_sp = ("sp" in values) or ("r13" in values)
         for name, value in values.items():
-            if name in ["control", "faultmask", "primask"]: continue
-            # GDB does not know SP, only MSP and PSP
+            if name in ["control", "faultmask", "primask"]:
+                continue
+            # Remove double FP registers (set via s0..s31)
+            if name.startswith("d"):
+                continue
             if name in ["sp", "r13"]:
-                name = "msp"
+                self.write_register("sp", value, strict=strict)
+                continue
             if name == "msp":
-                self.write_register("r13", value)
-            # Remove double FP registers
-            if name.startswith("d"): continue
-            self.write_register(name, value)
+                self.write_register("msp", value, strict=strict)
+                if not has_explicit_sp:
+                    self.write_register("sp", value, strict=strict)
+                continue
+            self.write_register(name, value, strict=strict)
 
     def fix_nuttx_sp(self, regs: dict[str, int]):
         """Fixes stored SP, as NuttX incorrectly stores the SP (is off by 4 bytes)"""
@@ -80,7 +89,7 @@ class Base:
 
         :return: the symbol if found or `None`
         """
-        if (function := self._gdb.lookup_global_symbol(function_name)) is None:
+        if (function := utils.lookup_global_symbol(self._gdb, function_name)) is None:
             return None
         function = function.value()
         function_block = self._gdb.block_for_pc(int(function.address))
@@ -92,13 +101,13 @@ class Base:
 
     def lookup_static_symbol_ptr(self, name: str) -> "gdb.Value":
         """:return: a Value to a static symbol name"""
-        if symbol := self._gdb.lookup_static_symbol(name):
+        if symbol := utils.lookup_static_symbol(self._gdb, name):
             return self.value_ptr(symbol)
         return None
 
     def lookup_global_symbol_ptr(self, name) -> "gdb.Value":
         """:return: a Value to a global symbol name"""
-        if symbol := self._gdb.lookup_global_symbol(name):
+        if symbol := utils.lookup_global_symbol(self._gdb, name):
             return self.value_ptr(symbol)
         return None
 
@@ -167,16 +176,48 @@ class Base:
         """:return: the block for a program location"""
         return self._gdb.block_for_pc(int(pc))
 
+    @cached_property
+    def _symbol_desc_cache(self) -> dict[int, str | None]:
+        return {}
+
     def description_at(self, addr: int) -> str | None:
-        """:return: the human-readable symbol description at an address"""
-        output = self._gdb.execute(f"info symbol *{int(addr)}", to_string=True)
-        if match := re.search(r"(.*?) in section (.*?)", output):
-            return match.group(1)
+        """:return: the human-readable ELF symbol description at `addr` (without dereferencing `*addr`!)"""
+        key = int(addr)
+        if key in self._symbol_desc_cache:
+            return self._symbol_desc_cache[key]
+        output = self._gdb.execute(f"info symbol {key:#x}", to_string=True) or ""
+        desc = None
+        if match := re.search(r"^(.*?) in section ", output.strip()):
+            cand = match.group(1).strip()
+            if not cand.startswith("No symbol"):
+                desc = cand
+        self._symbol_desc_cache[key] = desc
+        return desc
+
+    def function_name_at(self, pc: int, block=None) -> str | None:
+        """
+        Resolves the true linked function name at `pc` (Thumb LSB masked), preferring
+        the ELF `.symtab` (`info symbol`) over `gdb.block_for_pc` so `--gc-sections`
+        discarded DWARF ghosts never shadow local/static functions (e.g. `stm32_bdma_interrupt`).
+        """
+        aligned_pc = int(pc) & ~1
+        if aligned_pc:
+            if sym_desc := self.description_at(aligned_pc):
+                return re.sub(r"\s*\+\s*\d+$", "", sym_desc).strip()
+        if block is None and aligned_pc:
+            try:
+                block = self.block(aligned_pc)
+            except Exception:
+                block = None
+        while block and block.function is None:
+            block = block.superblock
+        if block and block.function:
+            return block.function.name
         return None
 
     def integer_type(self, size: int, signed: bool = True) -> "gdb.Type":
-        """:return: The built-in integer type for the size in bits"""
-        return self._arch.integer_type(size * 8, signed=True)
+        """:return: The built-in integer type for the size in bytes"""
+        return self._arch.integer_type(size * 8, signed=signed)
 
     @property
     def uint32(self) -> "gdb.Type":
@@ -189,9 +230,9 @@ class Base:
         return self.integer_type(4, True)
 
 
-# Single callback makes GDB much faster, so we do the loop ourselves
-_CACHED_OBJECTS = None
+# Single callback + WeakSet avoids both GDB callback overhead and memory leaks
+_CACHED_OBJECTS: weakref.WeakSet[Base] | None = None
 def _invalidate_cached_properties(event):
-    global _CACHED_OBJECTS
-    for obj in _CACHED_OBJECTS:
-        if obj: obj._invalidate()
+    if _CACHED_OBJECTS is not None:
+        for obj in list(_CACHED_OBJECTS):
+            obj._invalidate()

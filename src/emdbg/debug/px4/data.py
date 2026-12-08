@@ -1,6 +1,8 @@
 # Copyright (c) 2023, Auterion AG
 # SPDX-License-Identifier: BSD-3-Clause
 
+from __future__ import annotations
+
 _fmu_v5x = {
     "A0":  ("ADC1_IN0", "SCALED_VDD_3V3_SENSORS1"),
     "A1":  ("ETH_REF_CLK", "ETH_REF_CLK"),
@@ -371,19 +373,113 @@ _fmu_v6s = {
     "H1":  ("OSC_OUT", "16_MHZ_OUT"),
 }
 
+import re
+from pathlib import Path
 from .device import Device
 
+_CUSTOM_PINOUT: dict[str, tuple[str, str]] | None = None
 
-def pinout(gdb, hint=None) -> dict:
+
+def _parse_single_gpio_header(path: Path) -> dict[str, tuple[str, str]]:
+    if not path.is_file():
+        return {}
+    text = path.read_text(errors="replace")
+    # Join line continuations
+    text = re.sub(r"\\\s*\n", " ", text)
+    pins: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("#"):
+            continue
+        m_macro = re.match(r"#\s*define\s+(GPIO_[A-Za-z0-9_]+)\s+(.+)$", stripped)
+        if not m_macro:
+            continue
+        macro_name, body = m_macro.group(1), m_macro.group(2)
+        if macro_name.startswith(("GPIO_PORT", "GPIO_PIN", "GPIO_AF", "GPIO_ALT", "GPIO_INPUT", "GPIO_OUTPUT")):
+            continue
+        port_pin = None
+        if m_port_pin := re.search(r"GPIO_PORT([A-K])\b.*?\bGPIO_PIN(\d{1,2})\b", body):
+            port_pin = f"{m_port_pin.group(1)}{int(m_port_pin.group(2))}"
+        elif m_comment := re.search(r"(?:/\*.*?\bP([A-K])(\d{1,2})\b.*?\*/|//.*?\bP([A-K])(\d{1,2})\b)", body):
+            p_let = m_comment.group(1) or m_comment.group(3)
+            p_num = m_comment.group(2) or m_comment.group(4)
+            port_pin = f"{p_let}{int(p_num)}"
+        if port_pin:
+            func_name = macro_name[5:] if macro_name.startswith("GPIO_") else macro_name
+            pins[port_pin] = (f"P{port_pin}", func_name)
+    return pins
+
+
+def load_pinout_from_board_config(header_path: str | Path) -> dict[str, tuple[str, str]]:
+    """
+    Parse PX4 `board_config.h` (and automatically merge sibling `nuttx-config/include/board.h`
+    when present, or resolve from a PX4 board directory / `.px4board` file) into a pinout map:
+    `{"A5": ("PA5", "SPI1_SCK"), ...}`.
+    """
+    path = Path(header_path)
+    headers_in_order: list[Path] = []
+
+    if path.is_dir():
+        board_root = path
+        nuttx_hdr = board_root / "nuttx-config/include/board.h"
+        src_hdr = board_root / "src/board_config.h"
+        if nuttx_hdr.is_file():
+            headers_in_order.append(nuttx_hdr)
+        if src_hdr.is_file():
+            headers_in_order.append(src_hdr)
+    elif path.is_file():
+        if path.suffix == ".px4board":
+            board_root = path.parent
+            for rel in ("nuttx-config/include/board.h", "src/board_config.h"):
+                cand = board_root / rel
+                if cand.is_file():
+                    headers_in_order.append(cand)
+        else:
+            # e.g. `.../boards/<vendor>/<board>/src/board_config.h` -> check `../nuttx-config/include/board.h`
+            if path.name == "board_config.h":
+                for rel_nuttx in (
+                    path.parent.parent / "nuttx-config/include/board.h",
+                    path.parent / "board.h",
+                ):
+                    if rel_nuttx.is_file() and rel_nuttx != path:
+                        headers_in_order.append(rel_nuttx)
+            headers_in_order.append(path)
+            if path.name == "board.h":
+                # Also overlay sibling `../../src/board_config.h` if user passed `board.h`
+                sib_cfg = path.parent.parent.parent / "src/board_config.h"
+                if sib_cfg.is_file():
+                    headers_in_order.append(sib_cfg)
+
+    merged: dict[str, tuple[str, str]] = {}
+    for hdr in headers_in_order:
+        merged.update(_parse_single_gpio_header(hdr))
+    return merged
+
+
+def set_custom_pinout(pinout_map: dict[str, tuple[str, str]] | None):
+    global _CUSTOM_PINOUT
+    _CUSTOM_PINOUT = pinout_map
+
+
+def pinout(gdb, hint=None) -> dict | None:
+    if _CUSTOM_PINOUT is not None:
+        return _CUSTOM_PINOUT
+    if hint is None:
+        return None
+    hint_str = str(hint).strip()
+    if hint_str.lower() in ("", "none", "generic", "auto"):
+        return None
+    hint_path = Path(hint_str)
+    if hint_path.exists():
+        parsed = load_pinout_from_board_config(hint_path)
+        return parsed or None
     hints = {
         "v5x": _fmu_v5x,
         "v6x": _fmu_v6x,
         "v6s": _fmu_v6s,
     }
+    hint_lower = hint_str.lower()
     for name, pins in hints.items():
-        if name in hint:
+        if name in hint_lower:
             return pins
-    return {
-        0x0451: _fmu_v5x,
-        0x0450: _fmu_v6s,
-    }.get(Device(gdb).devid, {})
+    return None

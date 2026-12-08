@@ -102,7 +102,7 @@ tools for analyzing PX4 at debug time.
 You can call the modules directly:
 
 ```
-(gdb) python print(px4.all_tasks_as_table(gdb))
+(gdb) python import rich; tbl, info = px4.all_tasks_as_table(gdb); rich.print(tbl); print(info)
 ```
 
 > **Note**  
@@ -194,7 +194,11 @@ Uptime: 19.33s total, 0.62s interval
 px4_files
 ```
 
-Pretty prints a table of open files and their private data handle.
+Pretty prints a table of open files and their private data handle (unnamed
+NuttX socket/special inodes are labeled `<socket>`, `<pipe>`, `<mqueue>`, or
+`<anon>`). Note that modern PX4 C++ uORB subscriptions operate directly on
+in-memory `uORB::DeviceNode` objects rather than VFS file descriptors; use
+`px4_uorb` to inspect uORB topics.
 
 ```
 (gdb) px4_files
@@ -382,7 +386,8 @@ px4_interrupts
 
 Pretty prints a table of all non-empty NuttX interrupts showing their state
 (E=enabled, P=pending, A=active), priority, function pointer, name, and
-argument.
+argument (including direct `SCB->VTOR` zero-latency vector handlers bypassing
+`g_irqvector`).
 
 ```
 (gdb) px4_interrupts
@@ -412,7 +417,7 @@ argument.
 
 ```
 px4_gpios [-f FILTER] [-ff FUNCTION_FILTER] [-pf PIN_FILTER]
-          [-s {pin,config,i,o,af,name,function}] [-c COLUMNS]
+          [-s {pin,config,in,out,af,name,function}] [-c COLUMNS]
 
 options:
   -f, --filter FILTER
@@ -421,7 +426,7 @@ options:
                         Regex filter for FMU functions.
   -pf, --pin-filter PIN_FILTER
                         Regex filter for GPIO pin names.
-  -s, --sort {pin,config,i,o,af,name,function}
+  -s, --sort {pin,config,in,out,af,name,function}
                         Column name to sort the table by.
   -c, --columns COLUMNS
                         Number of columns to print.
@@ -529,10 +534,11 @@ px4_rbreak (file):function:+offset | (file):function:regex
 ```
 
 Finds the absolute location of a relative line number offset or regex pattern
-inside a function inside an optional file name, then sets a breakpoint on that
-location. This allows you to reliably set breakpoints inside files whose line
-numbering and content is changing during development. Remember to escape all
-special regex characters for the match to work correctly!
+inside a function (including C++ `Namespace::Class::method` names) inside an
+optional file name, then sets a breakpoint on that location. This allows you to
+reliably set breakpoints inside files whose line numbering and content is
+changing during development. Remember to escape all special regex characters for
+the match to work correctly!
 
 ```
 (gdb) px4_rbreak :nxsem_boostholderprio:nxsched_set_priority\(htcb, *rtcb->sched_priority\);
@@ -545,14 +551,15 @@ Breakpoint 2 at 0x800b620: file semaphore/sem_holder.c, line 550.
 ### px4_coredump
 
 ```
-px4_coredump [--memory start:size] [--file coredump_{datetime}.txt] [--flash]
+px4_coredump [--memory start:size] [--file coredump_{datetime}.txt] [--flash] [--peripherals]
 ```
 
 Dumps the memories into a coredump file suffixed with the current date and time.
 The coredump file can be passed to the [CrashDebug](crashdebug.md) debug
-backend. By default, the SRAM memories and all peripherals listed in the SVD
-file of the target are copied. Optionally, the non-volatile FLASH memory can
-also be dumped for later analysis.
+backend. By default, safe SRAM regions and Cortex-M SCB/core fault registers are
+copied without reading destructive peripheral data FIFOs (`UART RDR`, `SPI RXDR`,
+`SDMMC FIFO`). Pass `--peripherals` to also dump all CMSIS-SVD peripheral
+registers, or `--flash` to include non-volatile FLASH memory.
 
 ```
 (gdb) px4_coredump
@@ -566,13 +573,18 @@ Coredump completed in 4.5s
 px4_pshow PERIPHERAL [REGISTER]
 ```
 
-Visualize the bit fields of one or all registers of a peripheral using the
-[`arm-gdb`](https://pypi.org/project/arm-gdb) plugin. This requires the
-CMSIS-SVD file of the device, which is defaulted for FMUv5x/v6x. For other
-devices, GDB must be launched with the correct `--svd` command line option.
+Visualize the bit fields of one or all registers of a peripheral. Supports both:
+- **ARMv7-M Core Peripherals** (`SCB`, `MPU`, `CACHE`, `TCM`, `NVIC`, `SYSTICK`,
+  `FPU`, `DWT`) directly from architectural PPB addresses without requiring any
+  vendor SVD file.
+- **STM32 CMSIS-SVD Peripherals** via the [`arm-gdb`](https://pypi.org/project/arm-gdb)
+  plugin, with case-insensitive peripheral/register matching and abbreviated
+  register prefix tolerance (e.g., `px4_pshow eth_dma`, `px4_pshow DMAMUX1 C0CR`,
+  `px4_pshow BDMA CCR0`). SVD files are auto-selected for supported STM32F4/F7/H7
+  devices or specified via `--svd`.
 
-Note that this command loads the SVD using `arm loadfile st SVDFILE` and then
-acts as an alias for `arm inspect /hab st PERIPHERAL [REGISTER]`.
+Note that for SVD peripherals this command loads the SVD using
+`arm loadfile st SVDFILE` and invokes `arm inspect /hab st PERIPHERAL [REGISTER]`.
 
 ```
 (gdb) px4_pshow DMA1 S7CR
@@ -686,6 +698,85 @@ Differences for DMA1:
 ```
 
 
+### px4_cache_mpu
+
+```
+px4_cache_mpu
+```
+
+Decodes Cortex-M7 I-Cache / D-Cache enable state (`SCB->CCR`), cache geometry
+(`CCSIDR`/`CLIDR`), ITCM/DTCM control (`CM7_ITCMCR`/`CM7_DTCMCR`), `MPU_CTRL`,
+and all configured ARMv7-M MPU regions (`RBAR`/`RASR` memory type, shareability,
+cache policy, access permissions, and `XN`) without requiring a vendor SVD file.
+
+
+### px4_dma
+
+```
+px4_dma
+```
+
+Scans active channels across STM32 `DMA1`, `DMA2`, `BDMA`, `MDMA`, `DMAMUX1/2`,
+and `Ethernet_DMA` (selecting STM32H7 vs STM32F4/F7 base addresses automatically),
+and cross-checks active memory pointers (`M0AR`/`M1AR`/descriptors) against the
+live MPU / D-Cache map and bus domain limits (flagging DTCM / out-of-D3-domain
+bus errors as `ERR`, unaligned Write-Back D-Cache buffers as `WARN`, and
+32-byte cache-line-aligned Write-Back buffers as `INFO`).
+
+
+### px4_rtos
+
+```
+px4_rtos
+```
+
+Audits NuttX `g_mmheap` heap usage and largest free block fragmentation,
+`g_intstackalloc` interrupt stack high-water mark, and Cortex-M interrupt
+masking / exception priorities (`PRIMASK`, `BASEPRI`, `FAULTMASK`, `CONTROL`,
+`SCB->SHPR`).
+
+
+### px4_uorb
+
+```
+px4_uorb [FILTER] [-d | --decode] [-n SAMPLES]
+```
+
+Traverses `uORB::Manager::_Instance->_device_master->_node_list` in memory (on
+both live SWD targets and offline coredumps) to display all C++
+`uORB::DeviceNode` topic instances, message/queue sizes, advertise state,
+publish generation counts, subscriber counts, and registered
+`SubscriptionCallbackWorkItem` callbacks, with optional case-insensitive regex
+filtering. Pass `--decode` (`-d`) and `-n SAMPLES` (`1..16`) to decode the most
+recent ring-buffer message frames into `field: value` pairs using DWARF
+`struct <topic>_s` types (an SWD/offline `listener <topic>`).
+
+
+### px4_wq
+
+```
+px4_wq [FILTER]
+```
+
+Traverses `px4::_wq_manager_wqs_list` non-destructively (without resetting
+`_run_count`) to display all `px4::WorkQueue` worker threads, relative
+priorities, runnable queue depths, currently executing/queued `WorkItem` states
+(`RUN`, `QUEUED`, `IDLE`), and average execution rates/intervals.
+
+
+### px4_params
+
+```
+px4_params [FILTER] [-a | --all]
+```
+
+Reads active PX4 runtime parameters directly from `user_config`,
+`runtime_defaults` (or legacy `param_values`), and `px4::parameters` over SWD or
+offline coredumps. Shows modified non-default parameters by default, or all
+matching parameters (including firmware defaults, `USER (unsaved)` status, and
+`params_active` usage flags) when a regex `FILTER` or `--all` is provided.
+
+
 ## Debugging HardFaults
 
 When attaching GDB to your target, it enables exception vector catching so that
@@ -757,5 +848,5 @@ $1 = (struct inode **) 0x8
 
 
 [gdbgui]: https://www.gdbgui.com
-[xpack]: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/tag/v12.2.1-1.2
+[xpack]: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/tag/v13.3.1-1.1
 [gdbpy]: https://sourceware.org/gdb/onlinedocs/gdb/Python-API.html

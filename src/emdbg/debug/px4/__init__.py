@@ -29,7 +29,22 @@ from .buffer import UartBuffer, ConsoleBuffer
 from .device import all_registers, all_registers_as_table, all_gpios_as_table
 from .device import vector_table, vector_table_as_table, Device, coredump
 from .device import discover as discover_device
-from .svd import PeripheralWatcher
+from .svd import (
+    PeripheralWatcher,
+    match_svd_peripheral,
+    match_svd_register,
+    suggest_svd_peripherals,
+)
+from .cortex_m import (
+    cache_mpu_report,
+    core_peripheral_report,
+    dma_report,
+    interrupt_stack_info,
+    nuttx_heap_info,
+    rtos_report,
+)
+from .uorb import uorb_report, work_queue_report
+from .params import params_report
 
 from .system_load import restart_system_load_monitor
 from .utils import gdb_backtrace as backtrace
